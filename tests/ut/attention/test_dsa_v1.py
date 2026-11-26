@@ -230,18 +230,16 @@ def _make_builder(
 
 
 @pytest.mark.parametrize(
-    ("metadata_op", "expected_sas_size"),
+    "metadata_op",
     [
-        (None, 1024),
-        (sparse_flash_mla_metadata, 2048),
-        (mixed_quant_sparse_flash_mla_metadata_fp8, 2048),
-        (mixed_quant_sparse_flash_mla_metadata_turboquant, 2048),
+        None,
+        sparse_flash_mla_metadata,
+        mixed_quant_sparse_flash_mla_metadata_fp8,
+        mixed_quant_sparse_flash_mla_metadata_turboquant,
     ],
 )
-def test_sas_metadata_buffers_match_selected_operator(
-    metadata_op,
-    expected_sas_size: int,
-):
+def test_sas_metadata_buffers_match_selected_operator(metadata_op):
+    """Every selectable metadata operator writes the same 1024-element layout."""
     plan = _mock_dsa_kv_plan(get_dsa_sparse_attn_metadata_op=metadata_op)
     plan.requires_block_offset_slots = False
     plan.uses_sparse_flash_mla = False
@@ -249,9 +247,9 @@ def test_sas_metadata_buffers_match_selected_operator(
         builder = _make_builder(4, num_speculative_tokens=3)
 
     assert builder.compressor_ratio == 4
-    assert builder.sas_metadata_buffer.numel() == expected_sas_size
+    assert builder.sas_metadata_buffer.numel() == SAS_METADATA_BUFFER_SIZE
     assert len(builder.spec_sas_metadata) == 3
-    assert all(buffer.numel() == expected_sas_size for buffer in builder.spec_sas_metadata)
+    assert all(buffer.numel() == SAS_METADATA_BUFFER_SIZE for buffer in builder.spec_sas_metadata)
     assert builder.qli_metadata_buffer.numel() == QLI_METADATA_BUFFER_SIZE
 
 

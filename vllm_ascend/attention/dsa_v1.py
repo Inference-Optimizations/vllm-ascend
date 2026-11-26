@@ -32,11 +32,6 @@ from vllm_ascend.attention.dsa_attn_kv_plan import (
     is_a5_bf16_kv_enabled,
     write_dsa_cache,
 )
-from vllm_ascend.attention.mixed_quant_sparse_flash_mla import (
-    mixed_quant_sparse_flash_mla_metadata_fp8,
-    mixed_quant_sparse_flash_mla_metadata_turboquant,
-)
-from vllm_ascend.attention.sparse_flash_mla import sparse_flash_mla_metadata
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     KVCacheRuntimeShapes,
@@ -98,10 +93,15 @@ else:
     dspark_swa_indices_supported = None  # type: ignore
 
 
-# The current SparseFlashMla and MixedQuant SAS ops use 2048 int32 elements;
-# QLI and the legacy metadata op use 1024.
+# Every SAS metadata operator a cache plan can select -- legacy SAS,
+# SparseFlashMla and MixedQuant FP8/TurboQuant -- writes a fixed 1024-element
+# int32 layout, and so does QLI; it is the length the registered fakes in
+# ``ops/packaged_attention.py`` declare and the one
+# ``dsa_v41.V41_METADATA_BUFFER_SIZE`` copies a plan into. The buffer handed to
+# the attention operator has to be exactly that long: a longer one is a shape
+# the operator rejects. An operator package that returns a different plan
+# length needs the accept-either form of ``sfa_v1.build_smla_metadata``.
 SAS_METADATA_BUFFER_SIZE = 1024
-SPARSE_FLASH_MLA_METADATA_BUFFER_SIZE = 2048
 QLI_METADATA_BUFFER_SIZE = 1024
 
 
@@ -808,18 +808,7 @@ class AscendDSAMetadataBuilder(AttentionMetadataBuilder[AscendDSAMetadata]):
         self.logical_block_size = kv_cache_spec.block_size
         self.storage_block_size = kv_cache_spec.num_states
         self.compressor_ratio = kv_cache_spec.tokens_per_state
-        sas_plan = get_dsa_attn_kv_plan(vllm_config, self.compressor_ratio)
-        # Size the buffer for the metadata operator selected by the cache plan.
-        self.sas_metadata_buffer_size = (
-            SPARSE_FLASH_MLA_METADATA_BUFFER_SIZE
-            if sas_plan.get_dsa_sparse_attn_metadata_op()
-            in (
-                sparse_flash_mla_metadata,
-                mixed_quant_sparse_flash_mla_metadata_fp8,
-                mixed_quant_sparse_flash_mla_metadata_turboquant,
-            )
-            else SAS_METADATA_BUFFER_SIZE
-        )
+        self.sas_metadata_buffer_size = SAS_METADATA_BUFFER_SIZE
         scheduler_config = vllm_config.scheduler_config
         self.speculative_config = vllm_config.speculative_config
         self.decode_threshold = 1
