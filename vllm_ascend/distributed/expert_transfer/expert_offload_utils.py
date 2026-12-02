@@ -19,14 +19,15 @@ class ExpertMapBuffer:
 
     def __init__(self, num_experts: int, device: torch.device):
         self.host_map = torch.zeros(num_experts, dtype=torch.long, device="cpu", pin_memory=device.type == "npu")
-        # Keep a zero-copy CPU view so updates create no temporary mapping tensors.
-        self._host_array = self.host_map.numpy()
+        # Zero-copy CPU view of the committed map, so updates create no temporary mapping
+        # tensors and a planner can read residency as -1 for every absent expert.
+        self.expert_to_slot = self.host_map.numpy()
         self.device_map = torch.empty(num_experts, dtype=torch.long, device=device)
 
     def update(self, slot_to_expert: tuple[int, ...]) -> None:
-        self._host_array.fill(-1)
+        self.expert_to_slot.fill(-1)
         for slot, expert_id in enumerate(slot_to_expert):
-            self._host_array[expert_id] = slot
+            self.expert_to_slot[expert_id] = slot
 
     def remap(self, topk_ids: torch.Tensor) -> torch.Tensor:
         self.device_map.copy_(self.host_map, non_blocking=True)
@@ -131,8 +132,30 @@ def prepare_graph_capture(graph_manager: ModelAclGraphManager, needs_capture: Ca
         expert_offload_manager.prepare_graph_capture(graph_manager, needs_capture)
 
 
+def report_cache_stats(runner: NPUModelRunner) -> str | None:
+    """Reduce and emit the decode cache-hit table now, returning it.
+
+    Graph replay records from a host callback, so the device is synchronized first: an
+    unfinished replay would otherwise be missing from the step it belongs to. Safe to call
+    between steps, which is where the engine services its RPCs.
+    """
+    expert_offload_manager = get_manager(getattr(runner, "model", None))
+    if expert_offload_manager is None or expert_offload_manager.cache_stats is None:
+        return None
+    torch.npu.synchronize()
+    return expert_offload_manager.cache_stats.report()
+
+
 def shutdown(runner: NPUModelRunner) -> None:
     expert_offload_manager = get_manager(getattr(runner, "model", None))
     if expert_offload_manager is not None:
-        expert_offload_manager.shutdown()
+        try:
+            expert_offload_manager.shutdown()
+        finally:
+            if expert_offload_manager.cache_stats is not None:
+                # Shutdown synchronizes, so every in-flight callback has landed. The
+                # report is fenced off that step because it is also what teardown after a
+                # fatal error reaches: samples that cannot be completed are still worth
+                # having, and this is the run where nobody got to ask for them.
+                expert_offload_manager.cache_stats.report()
         del runner.model._expert_offload_manager

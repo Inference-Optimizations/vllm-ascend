@@ -93,6 +93,8 @@ and context parallelism are not supported by this offload path.
 | `num_device_experts` | int or null | `null` | Required when enabled. Resident expert slots per layer; must satisfy `top_k <= num_device_experts < num_experts`. |
 | `protected_positions` | int or null | `null` | Leading protected verification positions, including the anchor. Range: `1` through `num_speculative_tokens + 1`. Set together with `suffix_experts` to enable expert-pool routing. |
 | `suffix_experts` | int or null | `null` | Candidates contributed by each restricted verification row, from `0` through the supported router's TopK. Each row still selects TopK experts from the shared pool. |
+| `resident_substitution_threshold` | float or null | `null` | Serve a low-confidence routed expert that is not on the device with a similarly scored resident one, skipping its transfer. In `(0, 1]`, useful between `0.01` and `0.1`, with `0.02` a reasonable start. Requires `enabled`. Unset keeps offload exact. |
+| `cache_stats_enabled` | bool | `false` | Collect decode slot-cache hit rates and expert demand counts, and log them on request and at shutdown. Requires `enabled`. |
 
 The optional DSpark expert pool is a **lossy optimization**: restricting expert
 choices can change generated text and model accuracy. Both routing fields must be
@@ -118,6 +120,33 @@ profiling, and incompatible routers use native routing.
 
 For the algorithm, input constraints, and tests, see the
 [expert-pool operator document](https://github.com/vllm-project/vllm-ascend/blob/159767fb7d15bdc21002737c459fe35d1fb4535c/vllm_ascend/ops/triton/docs/deepseek_expert_pool.md).
+
+Resident substitution is a second **lossy optimization**, and an independent one:
+
+```bash
+--additional-config '{"expert_offload_config":{"enabled":true,"num_device_experts":84,"resident_substitution_threshold":0.02}}'
+```
+
+During decode, a routed expert that is not on the device is replaced when its biased
+routing score is below `(1 + threshold)` times the row's (TopK+1)-th score; the stand-in
+is a resident expert the row did not select whose score falls within `(1 - threshold)` to
+`1` times that score. Setting the key therefore makes outputs differ from exact offload,
+and larger values trade more of that difference for fewer transfers; past roughly `0.1`
+the band reaches routes the router separates clearly. Layers whose router does not rank
+every expert of a row by one shared score are never substituted and stay exact:
+hash-routed, vision-biased, and group-selected layers (those choosing fewer expert groups
+than they define). Expert-pool routing restricts which experts a verification row may
+select, so those routes are no longer the row's best by score and the two fields cannot
+be combined. This is also unrelated to vLLM's `expert_substitution`, which replaces
+experts missing from the checkpoint with constant outputs.
+
+Cache statistics cover hit rates per layer and overall, plus routed-expert,
+on-demand-load and substituted-route counts summarised per layer-step and per decode
+step. With `VLLM_SERVER_DEV_MODE=1` set, `POST /collective_rpc` with
+`{"method": "report_expert_cache_stats"}` logs the table and returns it; it is also
+logged at engine teardown. With `resident_substitution_threshold` set, the rates count
+routes as the step finally issued them, so they rise with the threshold and are not
+directly comparable with an exact run's.
 
 <span id="runtime_guard"></span>**runtime_guard**
 

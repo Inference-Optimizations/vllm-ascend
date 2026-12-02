@@ -67,6 +67,21 @@ def test_default_off_and_explicit_enable(options):
     validate_expert_offload_layer(config, 8, 2)
 
 
+def test_optional_keys_require_enabled_offload_and_a_unit_threshold():
+    config = ExpertOffloadConfig(
+        enabled=True, num_device_experts=4, cache_stats_enabled=True, resident_substitution_threshold=0.04
+    )
+    assert config.cache_stats_enabled is True and config.resident_substitution_threshold == 0.04
+    for options in (
+        {"enabled": False, "cache_stats_enabled": True},
+        {"enabled": False, "resident_substitution_threshold": 0.04},
+        {"enabled": True, "num_device_experts": 4, "resident_substitution_threshold": 0.0},
+        {"enabled": True, "num_device_experts": 4, "resident_substitution_threshold": 1.5},
+    ):
+        with pytest.raises(ValueError):
+            ExpertOffloadConfig(**options)
+
+
 @pytest.mark.parametrize(
     "method,async_scheduling", [(None, True), ("dspark", True), ("mtp", True), ("deepseek_mtp", False)]
 )
@@ -134,6 +149,20 @@ def test_pool_validation_rejects_enabled_pool_before_disabled_offload_returns(su
         {"enabled": False, "protected_positions": 2, "suffix_experts": suffix}
     )
     with pytest.raises(ValueError, match="requires enabled expert offload"):
+        validate_expert_offload_config(config, None, None)
+
+
+def test_pool_validation_rejects_resident_substitution():
+    # Pool routing picks a verification row's experts from a shared pool, so they are no
+    # longer the row's best by score, which is the ranking substitution measures against.
+    config = ExpertOffloadConfig(
+        enabled=True,
+        num_device_experts=84,
+        protected_positions=2,
+        suffix_experts=2,
+        resident_substitution_threshold=0.02,
+    )
+    with pytest.raises(ValueError, match="cannot be combined"):
         validate_expert_offload_config(config, None, None)
 
 

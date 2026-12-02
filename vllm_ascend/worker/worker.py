@@ -512,6 +512,12 @@ class NPUWorker(GPUWorker):
         if engram_error is not None:
             raise engram_error
 
+    def report_expert_cache_stats(self) -> str | None:
+        """Return the expert offload decode cache-hit table, or None when it is not collected."""
+        from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
+
+        return expert_offload.report_cache_stats(self.model_runner)
+
     def _release_static_kernel_runtime(self) -> None:
         world_group = get_world_group()
         try:

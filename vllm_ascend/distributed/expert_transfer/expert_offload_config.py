@@ -34,6 +34,12 @@ def validate_expert_offload_config(
     pool_enabled = protected_positions is not None
     if pool_enabled and not expert_offload_config.enabled:
         raise ValueError("DSpark expert-pool routing requires enabled expert offload")
+    if pool_enabled and expert_offload_config.resident_substitution_threshold is not None:
+        # Pool routing already restricts which experts a verification row may select, so its
+        # routes are no longer the row's best by score, which is what substitution measures.
+        raise ValueError(
+            "DSpark expert-pool routing cannot be combined with expert_offload_config.resident_substitution_threshold"
+        )
     if not expert_offload_config.enabled:
         return
     if get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED:
