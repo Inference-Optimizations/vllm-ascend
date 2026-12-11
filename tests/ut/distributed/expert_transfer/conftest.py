@@ -105,7 +105,9 @@ def expert_factory(load_hook_class, monkeypatch):
         scheme.use_expert_weight_list = False
         layer = torch.nn.Module()
         layer.layer_name, layer.local_num_experts, layer.top_k, layer.activation = layer_name, experts, top_k, "silu"
-        layer.moe_config = SimpleNamespace(device="cpu", is_sequence_parallel=False, has_bias=False)
+        layer.moe_config = SimpleNamespace(
+            device="cpu", is_sequence_parallel=False, has_bias=False, has_hash_routing=False
+        )
         layer.router = router
         for name in MXFPExpertAdapter.tensor_names:
             output = 128 if name.startswith("w13") else 64

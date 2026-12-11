@@ -137,8 +137,26 @@ def prepare_graph_capture(graph_manager: ModelAclGraphManager, needs_capture: Ca
         expert_offload_manager.prepare_graph_capture(graph_manager, needs_capture)
 
 
+def report_cache_stats(runner: NPUModelRunner) -> str | None:
+    """Log and return the decode cache statistics table, or None when there is nothing to report.
+
+    The device is synchronized first, so a graph callback still recording lands in the step it
+    belongs to instead of being dropped from the table.
+    """
+    expert_offload_manager = get_manager(getattr(runner, "model", None))
+    if expert_offload_manager is None or expert_offload_manager.cache_stats is None:
+        return None
+    torch.npu.synchronize()
+    return expert_offload_manager.cache_stats.report()
+
+
 def shutdown(runner: NPUModelRunner) -> None:
     expert_offload_manager = get_manager(getattr(runner, "model", None))
     if expert_offload_manager is not None:
+        # A fallback for the request path: on some hosts EngineCore does not service its
+        # shutdown signal, so this does not always run.
+        if expert_offload_manager.cache_stats is not None:
+            torch.npu.synchronize()
+            expert_offload_manager.cache_stats.report()
         expert_offload_manager.shutdown()
         del runner.model._expert_offload_manager

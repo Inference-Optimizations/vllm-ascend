@@ -645,6 +645,8 @@ class ExpertOffloadConfig:
     suffix_experts: int | None = None
     # Unset keeps offload exact. The band is relative, so the value is a fraction.
     resident_substitution_threshold: float | None = Field(default=None, gt=0, le=1)
+    # Report per-layer decode cache hit rates and substitution counts at teardown or on request.
+    cache_stats_enabled: bool = False
 
     @model_validator(mode="after")
     def _validate_capacity(self):
@@ -654,6 +656,8 @@ class ExpertOffloadConfig:
             raise ValueError(
                 "expert_offload_config.resident_substitution_threshold requires expert_offload_config.enabled"
             )
+        if self.cache_stats_enabled and not self.enabled:
+            raise ValueError("expert_offload_config.cache_stats_enabled requires expert_offload_config.enabled")
         return self
 
 

@@ -96,6 +96,7 @@ and context parallelism are not supported by this offload path.
 | `protected_positions` | int or null | `null` | Leading protected verification positions, including the anchor. Range: `1` through `num_speculative_tokens + 1`. Set together with `suffix_experts` to enable expert-pool routing. |
 | `suffix_experts` | int or null | `null` | Candidates contributed by each restricted verification row, from `0` through the supported router's TopK. Each row still selects TopK experts from the shared pool. |
 | `resident_substitution_threshold` | float or null | `null` | Serve a low-confidence routed expert that is not on the device with a similarly scored resident one, skipping its transfer. In `(0, 1]`, useful between `0.01` and `0.1`, with `0.04` a reasonable start. Requires `enabled`. Unset keeps offload exact. |
+| `cache_stats_enabled` | bool | `false` | Report per-layer decode cache hit rates, demand counts and substitution counts at teardown, or on request through `/collective_rpc` with `report_expert_cache_stats`. Requires `enabled`. |
 
 The optional DSpark expert pool is a **lossy optimization**: restricting expert
 choices can change generated text and model accuracy. Both routing fields must be
