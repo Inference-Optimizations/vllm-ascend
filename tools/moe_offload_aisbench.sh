@@ -39,6 +39,12 @@ PORT="${PORT:-7001}"
 # graph only while tokens * top_k <= slots.
 OFFLOAD="${OFFLOAD:-1}"
 NUM_DEVICE_EXPERTS="${NUM_DEVICE_EXPERTS-profile}"   # per profile; the one knob worth sweeping
+# Free 2 MiB blocks the preflight wants to see in /proc/buddyinfo before launching. The
+# driver backs pinned host memory with compound pages of that size, so the expert store
+# needs blocks of that order and not merely free bytes. 1024 is four times the largest
+# single pinned request the engine makes, a 32-expert chunk of one layer's gate-and-up
+# tensor. 0 skips the check.
+BUDDY_WARN="${BUDDY_WARN:-1024}"
 # Decode cache hit-rate table per routed MoE layer. After the last pass this script asks
 # the engine for it over /collective_rpc, which logs it, and then lifts the table back out
 # of serve.log. The engine reports at teardown too, but EngineCore on this host does not
@@ -972,6 +978,30 @@ if (( OFFLOAD && ! SKIP_SERVE )) && [[ "$(ulimit -l)" != unlimited ]]; then
   ulimit -l unlimited 2>/dev/null || warn "RLIMIT_MEMLOCK is $(ulimit -l) KiB and cannot be raised
             here, so pinning the host expert store may fail. Start the container with
             --ulimit memlock=-1."
+fi
+# MemAvailable counts reclaimable page cache, which is 4 KiB fragments, so it reads healthy
+# while the supply of the 2 MiB compound pages the driver backs pinned memory with is
+# exhausted — and reading the weights is itself what exhausts it. A pinned allocation then
+# fails with "host out of memory" beside hundreds of free GB. This count is a snapshot of
+# what the kernel can hand out now, and the load consumes it, so a healthy number here is
+# necessary rather than sufficient.
+if (( OFFLOAD && ! SKIP_SERVE && BUDDY_WARN )) && [[ -r /proc/buddyinfo ]]; then
+  # The buddy order holding 2 MiB follows the page size: 4 KiB pages use order 9, the
+  # 64 KiB pages common on ARM64 servers use order 5. Column 5 is order 0.
+  blocks="$(awk -v ps="$(getconf PAGESIZE 2>/dev/null || echo 4096)" '
+    BEGIN { order = 0; while ((2 ^ order) * ps < 2097152) order++ }
+    $4 == "Normal" { total += $(5 + order) }
+    END { print total + 0 }' /proc/buddyinfo 2>/dev/null)"
+  if [[ "${blocks}" =~ ^[0-9]+$ ]]; then
+    echo "[host ] free 2 MiB blocks ${blocks} (want >= ${BUDDY_WARN})"
+    if (( blocks < BUDDY_WARN )); then
+      warn "only ${blocks} free 2 MiB blocks, under the ${BUDDY_WARN} this wants. Pinning the
+            expert store may fail with 'host out of memory' while free RAM looks fine. As root,
+            immediately before launching: echo 3 > /proc/sys/vm/drop_caches && echo 1 >
+            /proc/sys/vm/compact_memory, then re-check. Compaction holds for minutes, so run
+            it last."
+    fi
+  fi
 fi
 clean_plog
 
