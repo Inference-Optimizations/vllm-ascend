@@ -10,6 +10,30 @@ from vllm_ascend.distributed.expert_transfer.expert_offload_manager import HostE
 from vllm_ascend.distributed.expert_transfer.expert_weight_transfer import TorchExpertTransfer
 
 
+def test_raw_store_clones_without_pinning(monkeypatch):
+    def refuse_pinning(self, *args, **kwargs):
+        raise AssertionError("the raw expert store must not pin host memory")
+
+    monkeypatch.setattr(torch.Tensor, "pin_memory", refuse_pinning)
+    dtypes = {"w13_weight": torch.float8_e4m3fn, "w13_weight_scale": torch.float8_e8m0fnu}
+    layer = SimpleNamespace(local_num_experts=2)
+    for name, dtype in dtypes.items():
+        raw = torch.arange(1, 9, dtype=torch.uint8).reshape(2, 4).view(dtype)
+        setattr(layer, name, torch.nn.Parameter(raw, requires_grad=False))
+    store = HostExpertStore(layer, tuple(dtypes))
+
+    store.copy_from_layer(layer)
+
+    # The raw store owns its bytes in every dtype the MXFP schemes use, host memory
+    # unpinned: a whole layer of experts is far too large to ask the driver for in
+    # one 2 MiB-backed allocation, and nothing transfers out of these tensors.
+    for name in dtypes:
+        source, owned = getattr(layer, name), store.tensors[name]
+        assert owned.dtype == source.dtype
+        assert owned.data_ptr() != source.data_ptr()
+        torch.testing.assert_close(owned.view(torch.uint8), source.detach().view(torch.uint8))
+
+
 @pytest.mark.parametrize("kind", ["mxfp4", "mxfp8"])
 def test_native_storage_chunking_transfer_and_full_pool(expert_factory, manager_factory, native_runtime, kind):
     layer, _ = expert_factory(kind, experts=71)

@@ -77,11 +77,13 @@ class HostExpertStore:
         self.prepared: dict[str, PreparedExpertTensor] = {}
         self.prototypes: dict[str, torch.Tensor] = {}
 
-    def copy_from_layer(self, layer, *, pin_memory: bool = True) -> None:
+    def copy_from_layer(self, layer) -> None:
         for name in self.names:
             tensor = getattr(layer, name).detach()
-            # Own the CPU bytes independently of the checkpoint mmap.
-            self.tensors[name] = tensor.pin_memory() if pin_memory else tensor.clone()
+            # Own the CPU bytes independently of the checkpoint mmap. Plain host
+            # memory, not pinned: every reader goes through index_select, whose
+            # output is a fresh pageable tensor, so a pinned source transfers nothing.
+            self.tensors[name] = tensor.clone()
 
     def convert_to_native_layout(self, adapter, device) -> None:
         """Convert each expert once, retaining its complete physical storage on CPU.
@@ -268,7 +270,7 @@ class LayerOffloadBinding:
         return self.resident_substitution.staged_roles(rows) == RESTRICTED
 
     def initialize_storage(self, layer) -> None:
-        self.host_store.copy_from_layer(layer, pin_memory=self.device.type == "npu")
+        self.host_store.copy_from_layer(layer)
         self.resident = self.adapter.load_experts(self.host_store, range(self.num_slots), self.device)
         if self.device.type == "npu":
             torch.npu.current_stream(self.device).synchronize()
