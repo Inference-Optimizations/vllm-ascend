@@ -39,7 +39,8 @@ PORT="${PORT:-7001}"
 # graph only while tokens * top_k <= slots.
 OFFLOAD="${OFFLOAD:-1}"
 NUM_DEVICE_EXPERTS="${NUM_DEVICE_EXPERTS-profile}"   # per profile; the one knob worth sweeping
-# Free 2 MiB blocks the preflight wants to see in /proc/buddyinfo before launching. The
+# Free 2 MiB blocks the preflight wants to see in /proc/buddyinfo before launching, counted
+# on the smallest NUMA node, since that is where a single allocation can be served from. The
 # driver backs pinned host memory with compound pages of that size, so the expert store
 # needs blocks of that order and not merely free bytes. 1024 is four times the largest
 # single pinned request the engine makes, a 32-expert chunk of one layer's gate-and-up
@@ -283,6 +284,7 @@ warn() { echo "  warn    : $*" >&2; }
 gib()  { awk -v b="${1:-0}" 'BEGIN{printf "%.1f", b/1073741824}'; }
 show() { printf '  $ '; printf '%q ' "$@"; echo; }
 pint()   { [[ "${!1}" =~ ^[1-9][0-9]*$ ]] || die "$1 must be a positive integer, got '${!1}'"; }
+uint()   { [[ "${!1}" =~ ^(0|[1-9][0-9]*)$ ]] || die "$1 must be 0 or a positive integer, got '${!1}'"; }
 bool01() { [[ "${!1}" =~ ^[01]$ ]] || die "$1 must be 0 or 1, got '${!1}'"; }
 oneof()  { local n="$1"; shift; [[ " $* " == *" ${!n} "* ]] || die "$n must be one of: $*, got '${!n}'"; }
 # Give a knob still holding the literal `profile` this checkpoint's value. The
@@ -446,6 +448,8 @@ oneof RUN acc perf both
 oneof THINK_EFFORT high max
 [[ -z "${AVG_N}" ]] || pint AVG_N
 [[ -z "${BLOCK_SIZE}" ]] || pint BLOCK_SIZE
+# BUDDY_WARN is the one count that may legitimately be zero, which turns its check off.
+uint BUDDY_WARN
 # reap() SIGKILLs the whole session REAP_WAIT seconds after it starts, while the API
 # server is still inside its own window for EngineCore. The wider of the two has to be
 # the harness's, or teardown is cut off exactly where the table is written.
@@ -987,19 +991,24 @@ fi
 # necessary rather than sufficient.
 if (( OFFLOAD && ! SKIP_SERVE && BUDDY_WARN )) && [[ -r /proc/buddyinfo ]]; then
   # The buddy order holding 2 MiB follows the page size: 4 KiB pages use order 9, the
-  # 64 KiB pages common on ARM64 servers use order 5. Column 5 is order 0.
-  blocks="$(awk -v ps="$(getconf PAGESIZE 2>/dev/null || echo 4096)" '
+  # 64 KiB pages common on ARM64 servers use order 5. Column 5 is order 0. One allocation
+  # is served from a single node, so the smallest node is what governs it; the host-wide
+  # total is reported beside it because a wide gap between the two is the skew itself.
+  blocks=""; total=""
+  read -r blocks total < <(awk -v ps="$(getconf PAGESIZE 2>/dev/null || echo 4096)" '
     BEGIN { order = 0; while ((2 ^ order) * ps < 2097152) order++ }
-    $4 == "Normal" { total += $(5 + order) }
-    END { print total + 0 }' /proc/buddyinfo 2>/dev/null)"
+    $4 == "Normal" { node[$2] += $(5 + order); sum += $(5 + order) }
+    END { for (n in node) if (lowest == "" || node[n] < lowest) lowest = node[n]
+          print (lowest + 0), (sum + 0) }' /proc/buddyinfo 2>/dev/null)
   if [[ "${blocks}" =~ ^[0-9]+$ ]]; then
-    echo "[host ] free 2 MiB blocks ${blocks} (want >= ${BUDDY_WARN})"
+    echo "[host ] free 2 MiB blocks ${blocks} on the smallest node, ${total} host-wide (want >= ${BUDDY_WARN})"
     if (( blocks < BUDDY_WARN )); then
-      warn "only ${blocks} free 2 MiB blocks, under the ${BUDDY_WARN} this wants. Pinning the
-            expert store may fail with 'host out of memory' while free RAM looks fine. As root,
-            immediately before launching: echo 3 > /proc/sys/vm/drop_caches && echo 1 >
-            /proc/sys/vm/compact_memory, then re-check. Compaction holds for minutes, so run
-            it last."
+      warn "only ${blocks} free 2 MiB blocks on the smallest node, under the ${BUDDY_WARN} this
+            wants. A pinned allocation is served from one node, so the ${total} host-wide does not
+            help. Pinning the expert store may fail with 'host out of memory' while free RAM looks
+            fine. As root, immediately before launching: echo 3 > /proc/sys/vm/drop_caches && echo 1
+            > /proc/sys/vm/compact_memory, then re-check. Compaction holds for minutes, so run it
+            last."
     fi
   fi
 fi
