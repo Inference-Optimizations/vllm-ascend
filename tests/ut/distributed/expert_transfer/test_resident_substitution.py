@@ -274,7 +274,7 @@ def test_graph_substitution_spares_the_stand_in_and_credits_the_router(expert_fa
     # The router term holds the weights the router produced, not the biased scores the rule ranks
     # by, and history credits the experts the router asked for rather than the stand-in.
     assert state.router_score[4] == pytest.approx(0.90) and state.router_score[5] == pytest.approx(0.52)
-    assert state.freq == [0, 0, 0, 0, 1, 1]
+    assert state.freq.tolist() == [0, 0, 0, 0, 1, 1]
 
 
 def test_a_padded_replay_classifies_only_the_rows_a_request_produced(expert_factory, manager_factory, native_runtime):

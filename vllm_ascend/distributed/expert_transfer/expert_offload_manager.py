@@ -343,8 +343,8 @@ class LayerOffloadBinding:
                     scores_cpu = topk_weights.detach().to(device="cpu", dtype=torch.float32)
                 observed = self.lrc.observe(
                     0,
-                    ids_cpu[:num_tokens].tolist(),
-                    None if scores_cpu is None else scores_cpu[:num_tokens].tolist(),
+                    ids_cpu[:num_tokens].numpy(),
+                    None if scores_cpu is None else scores_cpu[:num_tokens].numpy(),
                 )
             if len(selected_expert_ids) <= self.num_slots:
                 substituted = 0
@@ -403,12 +403,12 @@ class LayerOffloadBinding:
     def plan_expert_loads(self, selected_expert_ids: set[int]) -> tuple[tuple[int, ...], tuple[tuple[int, int], ...]]:
         slot_to_expert = list(self.slot_to_expert)
         missing_expert_ids = sorted(selected_expert_ids - set(slot_to_expert))
+        if not missing_expert_ids:
+            return self.slot_to_expert, ()
         # Keep hits and evict the coldest unneeded resident experts.
-        victims = self.lrc.choose_victims(
-            0, dict(enumerate(slot_to_expert)), selected_expert_ids, len(missing_expert_ids)
-        )
-        expert_to_slot = {expert_id: slot for slot, expert_id in enumerate(slot_to_expert)}
-        replaceable_slots = [expert_to_slot[expert_id] for expert_id in victims]
+        victims = self.lrc.choose_victims(0, slot_to_expert, selected_expert_ids, len(missing_expert_ids))
+        # A victim is resident by construction, so its slot is where the residency holds it.
+        replaceable_slots = [slot_to_expert.index(expert_id) for expert_id in victims]
         if len(missing_expert_ids) > len(replaceable_slots):
             raise ValueError("selected experts exceed resident slot capacity")
         expert_loads = tuple(zip(missing_expert_ids, replaceable_slots))
@@ -443,9 +443,16 @@ class LayerOffloadBinding:
                 self.cache_h2d_bytes,
             )
 
-    def load_resident(self, slot_to_expert, expert_loads) -> None:
-        """Update slots and their map after every weight/scale copy completes."""
-        TorchExpertTransfer.copy_experts(self.adapter, self.host_store, self.resident, expert_loads, self.device)
+    def load_resident(self, slot_to_expert, expert_loads, *, stream=None) -> None:
+        """Update slots and their map once every weight/scale copy is on a stream.
+
+        Without ``stream`` the batch is drained here, so the weights are in place when this
+        returns. With one the copies are only submitted and the caller fences them, which is what
+        lets the map be published while they are still crossing the bus.
+        """
+        TorchExpertTransfer.copy_experts(
+            self.adapter, self.host_store, self.resident, expert_loads, self.device, stream=stream
+        )
         self.slot_to_expert = slot_to_expert
         cast(ExpertMapBuffer, self.mapping).update(slot_to_expert)
 
@@ -486,8 +493,8 @@ class LayerOffloadBinding:
                 )
                 observed = self.lrc.observe(
                     0,
-                    ids_cpu.reshape(-1, self.top_k)[:num_tokens].tolist(),
-                    None if scores_cpu is None else scores_cpu[:num_tokens].tolist(),
+                    self._graph_routes(num_topk_ids)[:num_tokens],
+                    None if scores_cpu is None else scores_cpu[:num_tokens].numpy(),
                 )
             substitution = self.resident_substitution
             substituted = 0
@@ -512,14 +519,15 @@ class LayerOffloadBinding:
                     selected_expert_ids = set(real_routes.reshape(-1).tolist())
             slot_to_expert, expert_loads = self.plan_expert_loads(selected_expert_ids)
             previous_residents = self.slot_to_expert
+            load_stream = None
             # Nothing to copy leaves nothing to publish: plan_expert_loads moves a slot only to
             # make room for a load, so with none the slot list and the map already describe this
-            # step, and rewriting them would cost a stream switch for an identical result.
+            # step, and rewriting them would cost a device switch for an identical result.
             if expert_loads:
                 # Report threads have their own current device/stream state.
                 torch.npu.set_device(self.device)
-                with torch.npu.stream(manager.graph_load_stream):
-                    self.load_resident(slot_to_expert, expert_loads)
+                load_stream = manager.graph_load_stream
+                self.load_resident(slot_to_expert, expert_loads, stream=load_stream)
             # record_layer takes a lock and does arithmetic only, which is what makes it safe on
             # the thread the compute stream is waiting for.
             self._record_layer(num_tokens, len(selected_expert_ids), len(expert_loads), substituted, from_graph=True)
@@ -528,6 +536,10 @@ class LayerOffloadBinding:
                 substitution.stage_slot_ids(
                     self._graph_routes(num_topk_ids), cast(ExpertMapBuffer, self.mapping)._host_array
                 )
+            if load_stream is not None:
+                # The callback holds the compute stream for its whole duration, so this step's
+                # weights have only to be in place before it returns.
+                load_stream.synchronize()
         except Exception:
             # torch_npu reports and clears callback exceptions. Do not let the
             # graph continue with partially overwritten weights and an old map.

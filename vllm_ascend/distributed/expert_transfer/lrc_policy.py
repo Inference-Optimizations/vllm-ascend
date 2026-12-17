@@ -1,7 +1,7 @@
 """Host LRC history and eviction ordering for single-worker expert paging."""
 
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -9,13 +9,17 @@ import numpy as np
 
 @dataclass
 class LRCLayerState:
-    # One sparse (expert_id, route_count) snapshot per observed token row.
-    recent_queue: deque[tuple[tuple[int, int], ...]] = field(default_factory=deque)
-    freq: list[int] = field(default_factory=list)
-    # Vectorize EMA decay; the remaining fields use sparse scalar updates.
+    # One observed token row's valid routes, oldest row first. Repeats are kept: an indexed count
+    # applies once per occurrence, so a row credits an expert the same way entering the window and
+    # leaving it, and neither end has to tally the row first.
+    recent_queue: deque[np.ndarray] = field(default_factory=deque)
+    # One entry per expert, in the dtypes the victim ranking is decided in: the window counts and
+    # the age term are exact in int64, and the router score needs float64 to keep two scores that
+    # differ in their last bits apart.
+    freq: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
     ema: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
-    router_score: list[float] = field(default_factory=list)
-    last_used: list[int] = field(default_factory=list)
+    router_score: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float64))
+    last_used: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
     step: int = 0
 
 
@@ -63,75 +67,92 @@ class LRCExpertCachePolicy:
     def _new_state(self) -> LRCLayerState:
         return LRCLayerState(
             recent_queue=deque(),
-            freq=[0 for _ in range(self.num_experts)],
+            freq=np.zeros(self.num_experts, dtype=np.int64),
             ema=np.zeros(self.num_experts, dtype=np.float32),
-            router_score=[0.0 for _ in range(self.num_experts)],
-            last_used=[-1 for _ in range(self.num_experts)],
+            router_score=np.zeros(self.num_experts, dtype=np.float64),
+            last_used=np.full(self.num_experts, -1, dtype=np.int64),
         )
 
     def observe(
         self,
         layer_idx: int,
-        topk_ids: Sequence[Sequence[int]],
-        router_scores: Sequence[Sequence[float]] | None = None,
+        topk_ids: Sequence[Sequence[int]] | np.ndarray,
+        router_scores: Sequence[Sequence[float]] | np.ndarray | None = None,
     ) -> set[int]:
-        """Update per-layer routing statistics and return unique routed ids."""
+        """Update per-layer routing statistics and return unique routed ids.
+
+        ``topk_ids`` is a rectangular [rows, top_k] of routed ids and ``router_scores`` their
+        scores in the same positions; either may be an array or a nested sequence. The routes are
+        copied, so a caller is free to overwrite or rewrite its own buffer once this returns. A
+        repeated id takes the last row that routed to it, and that row's score at its own
+        position.
+        """
         state = self.layer_states[layer_idx]
-        if router_scores is not None and (
-            len(router_scores) != len(topk_ids)
-            or any(len(scores) != len(ids) for ids, scores in zip(topk_ids, router_scores))
-        ):
-            raise ValueError("router scores must have the same shape as topk IDs")
-        score_rows = router_scores if router_scores is not None else []
-        unique: set[int] = set()
+        if router_scores is not None:
+            if isinstance(topk_ids, np.ndarray) and isinstance(router_scores, np.ndarray):
+                mismatched = topk_ids.shape != router_scores.shape
+            else:
+                mismatched = len(router_scores) != len(topk_ids) or any(
+                    len(scores) != len(ids) for ids, scores in zip(topk_ids, router_scores)
+                )
+            if mismatched:
+                raise ValueError("router scores must have the same shape as topk IDs")
+        # A copy, not a view: the window keeps one row of this array per observed row, and the
+        # graph callback hands over the pinned route buffer that a later replay overwrites.
+        routes = np.array(topk_ids, dtype=np.intp)
+        if routes.shape[0] == 0:
+            return set()
+        rows = routes.shape[0]
 
-        for row_index, row in enumerate(topk_ids):
-            raw_experts = tuple(int(eid) for eid in row)
-
-            # Retain original positions so invalid IDs cannot shift scores.
-            valid_routes = [(position, eid) for position, eid in enumerate(raw_experts) if 0 <= eid < self.num_experts]
-
-            experts = tuple(eid for _, eid in valid_routes)
-            unique.update(experts)
-            state.step += 1
-
-            # Vectorized EMA: decay the whole array once at C level, then add
-            # (1-beta) to the few hit experts. This is equivalent to the prior
-            # per-expert loop because numpy indexed += does not accumulate
-            # duplicate indices, matching the original set()-based hit semantics.
-            state.ema *= self.ema_beta
-            state.ema[np.array(experts, dtype=np.intp)] += self._one_minus_beta
-
-            counts: dict[int, int] = {}
-            for eid in experts:
-                counts[eid] = counts.get(eid, 0) + 1
-                state.freq[eid] += 1
-                state.last_used[eid] = state.step
-            state.recent_queue.append(tuple(counts.items()))
-
+        # Retain original positions so invalid IDs cannot shift scores.
+        valid = (routes >= 0) & (routes < self.num_experts)
+        if valid.all():
+            # What a router produces: every route is in range, so the rows are the routes
+            # themselves and crediting them needs no index arithmetic.
+            per_row = routes
+            experts = routes.reshape(-1)
+            state.last_used[routes] = (state.step + 1 + np.arange(rows, dtype=np.int64))[:, None]
             if router_scores is not None:
-                score_row = tuple(score_rows[row_index])
+                state.router_score[routes] = np.asarray(router_scores, dtype=np.float64)
+        else:
+            row_of, _ = np.nonzero(valid)
+            experts = routes[valid]
+            bounds = np.searchsorted(row_of, np.arange(rows + 1)).tolist()
+            per_row = [experts[bounds[row] : bounds[row + 1]] for row in range(rows)]
+            state.last_used[experts] = state.step + 1 + row_of
+            if router_scores is not None:
+                state.router_score[experts] = np.asarray(router_scores, dtype=np.float64)[valid]
 
-                # Index scores by the original route position.
-                for position, eid in valid_routes:
-                    state.router_score[eid] = float(score_row[position])
+        # A step credits an expert once per route, repeats included, which is what the window
+        # subtracts again when the row ages out of it.
+        state.freq += np.bincount(experts, minlength=self.num_experts)
+        for row_experts in per_row:
+            # Decayed once a row and credited at that row's distinct experts: numpy's indexed
+            # addition does not accumulate duplicate indices, so a repeated route adds no more.
+            state.ema *= self.ema_beta
+            state.ema[row_experts] += self._one_minus_beta
+            state.recent_queue.append(row_experts)
 
-            while len(state.recent_queue) > self.recent_window:
-                old_counts = state.recent_queue.popleft()
-                for old_eid, old_count in old_counts:
-                    state.freq[old_eid] -= old_count
-
-        return unique
+        state.step += rows
+        excess = len(state.recent_queue) - self.recent_window
+        if excess > 0:
+            # One subtraction for every row that aged out at once. Nothing between the rows reads
+            # freq, and an indexed count lands per occurrence however the rows are grouped.
+            evicted = [state.recent_queue.popleft() for _ in range(excess)]
+            state.freq -= np.bincount(np.concatenate(evicted), minlength=self.num_experts)
+        return set(experts.tolist())
 
     def choose_victims(
         self,
         layer_idx: int,
-        slot_owner: dict[int, int],
+        slot_owner: Mapping[int, int] | Sequence[int],
         protected: set[int],
         count: int,
     ) -> list[int]:
         """Return up to ``count`` resident experts ordered coldest first.
 
+        ``slot_owner`` is the residency, either as a slot-to-expert mapping or as the
+        slot-ordered expert ids themselves; only the experts it holds are read.
         Compute scores in bulk, breaking ties by last-used step and expert ID.
         """
         if count < 0:
@@ -139,17 +160,18 @@ class LRCExpertCachePolicy:
         if count == 0:
             return []
 
-        candidates = [eid for eid in slot_owner.values() if eid not in protected]
+        residents = slot_owner.values() if isinstance(slot_owner, Mapping) else slot_owner
+        candidates = [eid for eid in residents if eid not in protected]
         if not candidates:
             return []
 
         state = self.layer_states[layer_idx]
-        last_used = np.asarray(state.last_used, dtype=np.int64)
+        last_used = state.last_used
         age = np.where(last_used < 0, 0, state.step - last_used)
         scores = (
-            np.asarray(state.freq, dtype=np.float64) * self.recent_weight
+            state.freq * self.recent_weight
             + state.ema.astype(np.float64) * self.ema_weight
-            + np.asarray(state.router_score, dtype=np.float64) * self.router_weight
+            + state.router_score * self.router_weight
             - age.astype(np.float64) * self.age_weight
         )
 
@@ -182,4 +204,4 @@ class LRCExpertCachePolicy:
 
     def _victim_key(self, layer_idx: int, expert_id: int) -> tuple[float, int, int]:
         state = self.layer_states[layer_idx]
-        return (self.hotness(layer_idx, expert_id), state.last_used[expert_id], expert_id)
+        return (self.hotness(layer_idx, expert_id), int(state.last_used[expert_id]), expert_id)

@@ -239,7 +239,7 @@ def test_graph_callback_failure_exits_even_if_callback_exceptions_are_swallowed(
         binding.top_k = 1
         binding.observation_tokens_cpu = torch.zeros(1, dtype=torch.int32)
         torch.npu = SimpleNamespace(set_device=lambda _: None, stream=lambda _: nullcontext())
-        def fail(*args):
+        def fail(*args, **kwargs):
             raise RuntimeError("injected transfer failure")
         binding.load_resident = fail
         try:
@@ -290,8 +290,9 @@ def test_lrc_graph_and_eager_share_history_and_victim_order(expert_factory, mana
         torch.testing.assert_close(physical_graph, physical_eager)
         left, right = eager.lrc.layer_states[0], graph.lrc.layer_states[0]
         assert left.step == right.step
-        assert left.freq == right.freq and left.router_score == right.router_score
-        assert left.last_used == right.last_used and left.recent_queue == right.recent_queue
+        assert (left.freq == right.freq).all() and (left.router_score == right.router_score).all()
+        assert (left.last_used == right.last_used).all()
+        assert [row.tolist() for row in left.recent_queue] == [row.tolist() for row in right.recent_queue]
         assert (left.ema == right.ema).all()
         for name in graph.adapter.output_names:
             torch.testing.assert_close(graph.resident[name], eager.resident[name])
@@ -312,9 +313,38 @@ def test_graph_lrc_uses_stream_snapshot_not_next_batch_metadata(expert_factory, 
     manager.prepare_cache_observation(2, has_prefill=False)
     binding.update_graph(4)
     state = binding.lrc.layer_states[0]
-    assert state.step == 1 and state.freq == [1, 1, 0, 0, 0, 0]
+    assert state.step == 1 and state.freq.tolist() == [1, 1, 0, 0, 0, 0]
     # Padding routes still need valid resident mappings, even though not observed.
     assert {0, 1, 4, 5} <= set(binding.slot_to_expert)
+
+
+def test_graph_callback_publishes_the_map_before_it_fences_the_copies(expert_factory, manager_factory, native_runtime):
+    """Host bookkeeping runs while the batch is in flight, and the drain is the last thing."""
+    layer, _ = expert_factory(slots=4)
+    manager = manager_factory(layer)
+    binding = layer._expert_offload_binding
+    binding.host_store.convert_to_native_layout(binding.adapter, "cpu")
+    manager.graph_load_stream = native_runtime.stream
+    published = binding.mapping.update
+
+    def record(slot_to_expert):
+        native_runtime.calls.append("publish")
+        published(slot_to_expert)
+
+    binding.mapping.update = record
+    manager.prepare_cache_observation(2, has_prefill=False)
+    native_runtime.calls.clear()
+
+    binding.prepare_graph(torch.tensor([[0, 4], [1, 5]]), torch.tensor([[0.7, 0.3], [0.9, 0.1]]))
+
+    assert native_runtime.calls.index("publish") < native_runtime.calls.index("sync")
+    assert native_runtime.calls[-1] == "sync"
+
+    # Experts 4 and 5 are resident now, so there is no batch to submit and none to drain.
+    manager.prepare_cache_observation(2, has_prefill=False)
+    native_runtime.calls.clear()
+    binding.prepare_graph(torch.tensor([[0, 4], [1, 5]]), torch.tensor([[0.7, 0.3], [0.9, 0.1]]))
+    assert native_runtime.calls == []
 
 
 def test_capture_dummy_and_stale_graph_tail_do_not_pollute_history(expert_factory, manager_factory, native_runtime):
@@ -333,7 +363,7 @@ def test_capture_dummy_and_stale_graph_tail_do_not_pollute_history(expert_factor
     manager.prepare_cache_observation(1, has_prefill=False)
     binding.prepare_graph(torch.tensor([[0, 1]]), torch.tensor([[0.6, 0.4]]))
     state = binding.lrc.layer_states[0]
-    assert state.step == 1 and state.freq == [1, 1, 0, 0, 0, 0]
+    assert state.step == 1 and state.freq.tolist() == [1, 1, 0, 0, 0, 0]
     manager.prepare_cache_observation(0, has_prefill=True)
     binding.prepare_graph(torch.tensor([[4, 5]]), torch.tensor([[0.8, 0.2]]))
     assert binding.lrc.layer_step(0) == 1

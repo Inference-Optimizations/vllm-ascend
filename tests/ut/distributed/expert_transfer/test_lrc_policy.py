@@ -143,10 +143,10 @@ def test_choose_victims_matches_scalar_ranking(count):
     state = policy.layer_states[0]
     for _ in range(30):
         state.step = 1000
-        state.freq = rng.integers(0, 33, 256).tolist()
+        state.freq = rng.integers(0, 33, 256)
         state.ema = rng.random(256).astype(np.float32)
-        state.router_score = rng.random(256).tolist()
-        state.last_used = rng.integers(-1, 1001, 256).tolist()
+        state.router_score = rng.random(256)
+        state.last_used = rng.integers(-1, 1001, 256)
         residents = rng.choice(256, 120, replace=False).tolist()
         slot_owner = dict(enumerate(residents))
         protected = set(residents[:5])
@@ -235,7 +235,19 @@ def test_invalid_dimensions_and_decay(options):
 def test_invalid_ids_preserve_original_router_score_positions():
     policy = LRCExpertCachePolicy(num_layers=1, num_experts=4, cache_size=2, topk=2)
     assert policy.observe(0, [[-1, 2, 8, 1]], [[0.9, 0.2, 0.8, 0.1]]) == {1, 2}
-    assert policy.layer_states[0].router_score == [0.0, 0.1, 0.2, 0.0]
+    assert policy.layer_states[0].router_score.tolist() == [0.0, 0.1, 0.2, 0.0]
+
+
+def test_duplicate_routes_take_their_last_row_and_position():
+    """A repeated id keeps the last row that routed to it, and that row's own score position."""
+    policy = LRCExpertCachePolicy(num_layers=1, num_experts=6, cache_size=2, topk=3, recent_window=8)
+
+    policy.observe(0, [[1, 1, 2], [2, 3, 1]], [[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]])
+
+    state = policy.layer_states[0]
+    assert state.freq.tolist() == [0, 3, 2, 1, 0, 0]
+    assert state.last_used.tolist() == [-1, 2, 2, 2, -1, -1]
+    assert state.router_score.tolist() == [0.0, 0.6, 0.4, 0.5, 0.0, 0.0]
 
 
 @pytest.mark.parametrize("scores", [[], [[0.1]], [[0.1, 0.2], [0.3, 0.4]]])
