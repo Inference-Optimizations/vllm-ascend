@@ -6,9 +6,9 @@
 #   CARD=2 PORT=1161 TASKS=gpqa RUN=perf ./moe_offload_aisbench.sh
 #   MODEL=/models/GLM-5.3-Flash-w8a8-mxfp8 MTP=auto ./...
 #   MODEL=/models/DeepSeek-V4-Flash MTP=auto ./...
-#   SUBST_THRESHOLD=0.02 CACHE_STATS=1 TASKS=gsm8k RUN=acc ./...   # substitution accuracy
+#   SUBST=1 CACHE_STATS=1 TASKS=gsm8k RUN=acc ./...                # substitution accuracy
 #   POOL=1 TASKS=gsm8k RUN=acc ./...                               # upstream expert pool
-#   POOL=1 SUBST_THRESHOLD=0.02 TASKS=gsm8k RUN=acc ./...          # both together
+#   POOL=1 SUBST=1 TASKS=gsm8k RUN=acc ./...                       # both together
 #   DRY_RUN=1 ./...                           # print the plan, launch nothing
 #
 # Every knob is a default: set it in the environment, don't edit this file.
@@ -53,14 +53,13 @@ BUDDY_WARN="${BUDDY_WARN:-1024}"
 # tree that knows the key — the preflight refuses the run before launching when it does not.
 CACHE_STATS="${CACHE_STATS:-0}"
 # Resident-expert substitution: serve a low-confidence routed expert that is not in
-# a slot with a similarly scored one that is, skipping its transfer. Empty = unset =
-# exact offload; a value must be in (0, 1], useful between 0.01 and 0.1, with 0.02 a
-# reasonable start. Requires OFFLOAD, and a tree
-# that knows the key, which the preflight checks. Outputs then differ from exact
-# offload, so an accuracy run is the point of setting it.
-# NOTE the hit-rate table becomes post-substitution and rises with this value, so
-# comparing against exact means a second run, not a second column.
-SUBST_THRESHOLD="${SUBST_THRESHOLD:-}"
+# a slot with a similarly scored one that is, skipping its transfer. On or off only --
+# the engine compares scores within a band it fixes at 4%, which is not a serving knob.
+# Requires OFFLOAD, and a tree that knows the key, which the preflight checks. Outputs
+# then differ from exact offload, so an accuracy run is the point of setting it.
+# NOTE the hit-rate table becomes post-substitution when this is on, so comparing
+# against exact means a second run, not a second column.
+SUBST="${SUBST:-0}"
 # Upstream's DSpark expert-pool routing: POOL=1 caps how many DISTINCT experts one
 # verification step can activate, so fewer expert weights have to be fetched for it. The
 # leading PROTECTED_POSITIONS tokens of each request's verification window -- its anchor
@@ -73,8 +72,8 @@ SUBST_THRESHOLD="${SUBST_THRESHOLD:-}"
 # own six routed experts per token rather than by this checkpoint's top_k, and 0 is
 # valid. Needs OFFLOAD, the dspark drafter, and a tree that knows the keys -- the
 # preflight checks all three.
-# This is the same ground as SUBST_THRESHOLD approached from the other end: the pool
-# prunes what a token MAY route to before routing, substitution redirects what it got
+# This is the same ground as SUBST approached from the other end: the pool prunes what
+# a token MAY route to before routing, substitution redirects what it got
 # once routed. Both are lossy. They can now run together: a restricted verification row
 # keeps exact offload, because its routes are the pool's shared candidates rather than
 # its own best by score, so it has nothing substitution can measure. Comparing the two
@@ -342,7 +341,7 @@ ASCEND_PKG=""; ASCEND_DIR=""; ASCEND_HEAD=""; OFFLOAD_KEYS=""
 # The flags come first because the model probe below branches on OFFLOAD, and the
 # numbers after it, because the profile is what fills some of them.
 for v in OFFLOAD THINK ENFORCE_EAGER ENABLE_PREFIX_CACHING ASYNC_SCHED SPEC_EAGER \
-         DRY_RUN SKIP_SERVE CLEAN_PLOG UNSET_PROXY TOKENIZER_CHECK CACHE_STATS POOL; do bool01 "${v}"; done
+         DRY_RUN SKIP_SERVE CLEAN_PLOG UNSET_PROXY TOKENIZER_CHECK CACHE_STATS SUBST POOL; do bool01 "${v}"; done
 
 # ── this model's facts, and this model's defaults ───────────────────────────
 # One file serves both checkpoints because every difference between them is a
@@ -472,10 +471,7 @@ fi
   || die "TEMPERATURE must be empty (the preset) or a non-negative number, got '${TEMPERATURE}'"
 [[ -z "${TOP_P}" || "${TOP_P}" =~ ^(0?\.[0-9]*[1-9][0-9]*|1(\.0+)?)$ ]] \
   || die "TOP_P must be empty (the preset) or a fraction in (0,1], got '${TOP_P}'"
-# The engine rejects 0 rather than reading it as "off", so only an EMPTY value is off.
-[[ -z "${SUBST_THRESHOLD}" || "${SUBST_THRESHOLD}" =~ ^(0?\.[0-9]*[1-9][0-9]*|1(\.0+)?)$ ]] \
-  || die "SUBST_THRESHOLD must be empty (exact offload) or a fraction in (0,1], got '${SUBST_THRESHOLD}'"
-(( OFFLOAD )) || [[ -z "${SUBST_THRESHOLD}" ]] || die "SUBST_THRESHOLD needs OFFLOAD=1: substitution
+(( OFFLOAD || ! SUBST )) || die "SUBST=1 needs OFFLOAD=1: substitution
        exists only to skip an expert transfer, and the engine refuses the key without offload."
 # The pool's own top_k, fixed in its operator at DeepSeek's six routed experts per token.
 POOL_TOPK=6
@@ -816,8 +812,7 @@ if (( OFFLOAD )); then
   # The engine refuses cache_stats_enabled without enabled, so it is only ever
   # added inside this branch.
   (( CACHE_STATS )) && OFFLOAD_CFG+=",\"cache_stats_enabled\":true"
-  [[ -n "${SUBST_THRESHOLD}" ]] && \
-    OFFLOAD_CFG+=",\"resident_substitution_threshold\":${SUBST_THRESHOLD}"
+  (( SUBST )) && OFFLOAD_CFG+=",\"resident_substitution\":true"
   (( POOL )) && \
     OFFLOAD_CFG+=",\"protected_positions\":${PROTECTED_POSITIONS},\"suffix_experts\":${SUFFIX_EXPERTS}"
   ADDITIONAL_CFG_ENTRIES+=( "\"expert_offload_config\":{${OFFLOAD_CFG}}" )
@@ -892,7 +887,7 @@ echo "  model   : profile=${PROFILE} type=${MODEL_TYPE:-?} quant=${QUANTIZATION:
      "mm=${MM_LIMIT:-unlimited}"
 if (( OFFLOAD )); then
   echo "  offload : slots=${NUM_DEVICE_EXPERTS} top_k=${TOPK} num_experts=${NUM_EXPERTS:-?}" \
-       "subst=${SUBST_THRESHOLD:-off} stats=$( ((CACHE_STATS)) && echo on || echo off)" \
+       "subst=$( ((SUBST)) && echo on || echo off) stats=$( ((CACHE_STATS)) && echo on || echo off)" \
        "pool=$( ((POOL)) && echo "P${PROTECTED_POSITIONS}E${SUFFIX_EXPERTS}" || echo off)"
   echo "  capacity: graph-eligible to ${CAPTURE_BOUND} tokens/step; this step is ${DECODE_TOKENS}"
 else
@@ -969,8 +964,7 @@ if (( OFFLOAD )); then
   else
     needs_offload_key num_device_experts "OFFLOAD=1"
     (( ! CACHE_STATS )) || needs_offload_key cache_stats_enabled "CACHE_STATS=1"
-    [[ -z "${SUBST_THRESHOLD}" ]] || \
-      needs_offload_key resident_substitution_threshold "SUBST_THRESHOLD=${SUBST_THRESHOLD}"
+    (( ! SUBST )) || needs_offload_key resident_substitution "SUBST=1"
     (( ! POOL )) || needs_offload_key protected_positions "POOL=1"
     (( ! POOL )) || needs_offload_key suffix_experts "POOL=1"
   fi
