@@ -48,7 +48,7 @@ def test_a_layer_seen_twice_opens_the_next_decode_step():
 
 def test_a_padded_graph_step_counts_only_the_rows_a_request_produced(expert_factory, manager_factory, native_runtime):
     """A padded row carries the first row's routes, so rewriting it would count them twice."""
-    layer, _ = expert_factory(slots=4, router=ROUTER, substitution_threshold=0.5)
+    layer, _ = expert_factory(slots=4, router=ROUTER, resident_substitution=True, substitution_band=0.5)
     manager = manager_factory(layer)
     binding = layer._expert_offload_binding
     binding.cache_stats = manager.cache_stats = ExpertCacheStats()

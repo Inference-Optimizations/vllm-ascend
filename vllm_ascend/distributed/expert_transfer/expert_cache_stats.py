@@ -214,8 +214,9 @@ class ExpertCacheStats:
             notes = [
                 "routed, hits and on-demand loads are post-substitution: a stand-in counts as a hit",
                 "substituted counts rewritten routes, so it can exceed routed",
-                "the periodic [EXPERT-OFFLOAD-CACHE] line is NOT: its hits and misses come from",
-                "the routed set before any rewrite, so only its loads move with substitution",
+                "the periodic [EXPERT-OFFLOAD-CACHE] line is NOT: its hits and misses come from the",
+                "routed set before any rewrite, and its substituted_misses is the part of those",
+                "misses a stand-in served, so hits + substituted_misses is its transfer-avoided set",
             ]
         lines = [
             rule,

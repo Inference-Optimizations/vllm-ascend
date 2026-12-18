@@ -173,6 +173,7 @@ class LayerOffloadBinding:
         cache_router_weight: float = 0.3,
         cache_age_weight: float = 0.01,
         cache_stats_log_interval: int = 0,
+        substitution_band: float = 0.04,
     ) -> None:
         if not isinstance(cache_recent_window, int) or cache_recent_window < 1:
             raise ValueError("cache_recent_window must be a positive integer")
@@ -188,6 +189,12 @@ class LayerOffloadBinding:
                 raise ValueError(f"{name} must be finite and >= 0")
         if not isinstance(cache_stats_log_interval, int) or cache_stats_log_interval < 0:
             raise ValueError("cache_stats_log_interval must be a non-negative integer")
+        if (
+            isinstance(substitution_band, bool)
+            or not math.isfinite(substitution_band)
+            or not 0.0 < substitution_band <= 1.0
+        ):
+            raise ValueError("substitution_band must be finite and in (0, 1]")
 
         validate_expert_offload_layer(expert_offload_config, layer.local_num_experts, layer.top_k)
         if layer.moe_config.is_sequence_parallel or layer.moe_config.has_bias:
@@ -198,7 +205,8 @@ class LayerOffloadBinding:
         self.num_experts = layer.local_num_experts
         self.num_slots = expert_offload_config.num_device_experts
         self.top_k = layer.top_k
-        self.substitution_threshold = expert_offload_config.resident_substitution_threshold
+        # The config says only whether substitution runs; None is what keeps offload exact.
+        self.substitution_threshold = substitution_band if expert_offload_config.resident_substitution else None
         self.cache_stats_enabled = expert_offload_config.cache_stats_enabled
         # A hash-routed layer shares the slot cache but is routed by token id rather than by
         # score, so its hit rate is a different quantity and is reported separately.
@@ -229,7 +237,7 @@ class LayerOffloadBinding:
         self.observation_tokens_cpu: torch.Tensor | None = None
         self.cache_stats_log_interval = cache_stats_log_interval
         self.cache_calls = self.cache_hits = self.cache_misses = self.cache_fallbacks = 0
-        self.cache_loads = self.cache_h2d_bytes = 0
+        self.cache_substituted_misses = self.cache_loads = self.cache_h2d_bytes = 0
 
     @property
     def dspark_expert_pool(self) -> DSparkExpertPool | None:
@@ -378,7 +386,7 @@ class LayerOffloadBinding:
                 self._record_layer(
                     num_tokens, len(selected_expert_ids), len(expert_loads), substituted, from_graph=False
                 )
-                self.record_cache_stats(observed, previous_residents, len(expert_loads))
+                self.record_cache_stats(observed, previous_residents, len(expert_loads), selected_expert_ids)
                 return (
                     ExpertWeightView(layer, self.resident),
                     mapping.remap(topk_ids),
@@ -392,7 +400,7 @@ class LayerOffloadBinding:
             # from the host, so it is counted as an over-capacity layer-step and nothing else.
             if self.cache_stats is not None and num_tokens:
                 self.cache_stats.record_overflow()
-            self.record_cache_stats(observed, self.slot_to_expert, host_loads, full_pool=True)
+            self.record_cache_stats(observed, self.slot_to_expert, host_loads, selected_expert_ids, full_pool=True)
         return (
             ExpertWeightView(layer, full_weights),
             topk_ids,
@@ -416,8 +424,15 @@ class LayerOffloadBinding:
             slot_to_expert[slot] = expert_id
         return tuple(slot_to_expert), expert_loads
 
-    def record_cache_stats(self, observed, previous_residents, loads: int, *, full_pool: bool = False) -> None:
-        """Count unique actual experts; full-pool calls have separate accounting."""
+    def record_cache_stats(
+        self, observed, previous_residents, loads: int, selected_expert_ids: set[int], *, full_pool: bool = False
+    ) -> None:
+        """Count unique actual experts; full-pool calls have separate accounting.
+
+        `observed` holds the experts the gate routed, before any substitution, so a route a
+        stand-in served still counts as a miss. `substituted_misses` is the subset of those
+        misses the resident map answered without a copy; the rest are what the step fetches.
+        """
         if observed is None or self.cache_stats_log_interval == 0:
             return
         self.cache_calls += 1
@@ -427,17 +442,22 @@ class LayerOffloadBinding:
             hits = len(observed.intersection(previous_residents))
             self.cache_hits += hits
             self.cache_misses += len(observed) - hits
+            # A routed expert the step no longer asks for reads a resident stand-in instead, so
+            # the cache answered that miss without a copy. An exact step rewrites nothing and its
+            # routed set covers every observed expert, which leaves this 0.
+            self.cache_substituted_misses += len(observed.difference(previous_residents, selected_expert_ids))
         self.cache_loads += loads
         self.cache_h2d_bytes += loads * sum(item.expert_bytes for item in self.host_store.prepared.values())
         if self.cache_calls % self.cache_stats_log_interval == 0:
             logger.info(
                 "[EXPERT-OFFLOAD-CACHE] layer=%s policy=lrc calls=%d policy_step=%d "
-                "hits=%d misses=%d fallback_calls=%d loads=%d h2d_bytes=%d",
+                "hits=%d misses=%d substituted_misses=%d fallback_calls=%d loads=%d h2d_bytes=%d",
                 self.layer_name,
                 self.cache_calls,
                 self.lrc.layer_step(0),
                 self.cache_hits,
                 self.cache_misses,
+                self.cache_substituted_misses,
                 self.cache_fallbacks,
                 self.cache_loads,
                 self.cache_h2d_bytes,
@@ -531,7 +551,7 @@ class LayerOffloadBinding:
             # record_layer takes a lock and does arithmetic only, which is what makes it safe on
             # the thread the compute stream is waiting for.
             self._record_layer(num_tokens, len(selected_expert_ids), len(expert_loads), substituted, from_graph=True)
-            self.record_cache_stats(observed, previous_residents, len(expert_loads))
+            self.record_cache_stats(observed, previous_residents, len(expert_loads), selected_expert_ids)
             if substitution is not None:
                 substitution.stage_slot_ids(
                     self._graph_routes(num_topk_ids), cast(ExpertMapBuffer, self.mapping)._host_array
@@ -950,6 +970,7 @@ class ExpertOffloadManager:
             suffix_experts,
             num_speculative_tokens=runner.speculative_config.num_speculative_tokens,
             num_device_experts=offload_config.num_device_experts,
+            replay_roles=offload_config.resident_substitution,
         )
         for layer in layers:
             binding = layer._expert_offload_binding
