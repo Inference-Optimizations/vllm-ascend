@@ -13,6 +13,7 @@ from vllm_ascend.distributed.expert_transfer.dspark_expert_pool import (
     build_roles,
 )
 from vllm_ascend.distributed.expert_transfer.expert_offload_manager import ExpertOffloadManager
+from vllm_ascend.ops.triton.deepseek_expert_pool import RESTRICTED, UNRESTRICTED
 
 
 @pytest.mark.parametrize(
@@ -88,6 +89,29 @@ def test_same_graph_bucket_refreshes_padding_and_disables_on_ordinary_decode():
     assert pool.roles.data_ptr() == address
     pool.prepare(make_batch([0, 1], None, 1))
     assert not pool.active
+
+
+@pytest.mark.parametrize("replay_roles", [False, True])
+def test_an_unrestricted_step_stages_roles_only_for_a_replay_consumer(replay_roles):
+    """A replay consumer reads roles for every step it reports, so every step must stage them."""
+    pool = DSparkExpertPool(
+        torch.device("cpu"),
+        capacity=6,
+        protected_positions=2,
+        suffix_experts=0,
+        num_speculative_tokens=5,
+        num_device_experts=84,
+        replay_roles=replay_roles,
+    )
+    # A restricted step's roles, as the device would still be holding them.
+    pool.roles.fill_(RESTRICTED)
+
+    pool.prepare(make_batch([0, 1], None, 1))
+
+    assert not pool.active
+    # Staged, the row carries this step's own role; left alone, it still reads as restricted,
+    # which is what a graph callback would act on.
+    assert pool.roles[0].item() == (UNRESTRICTED if replay_roles else RESTRICTED)
 
 
 def test_structured_output_keeps_the_same_verification_roles():

@@ -84,11 +84,16 @@ def _make_pool_runner(expert_factory):
     return manager, runner, layers
 
 
+@pytest.mark.parametrize("resident_substitution", [False, True])
 @pytest.mark.parametrize("suffix", [0, 2])
-def test_manager_owns_one_pool_and_only_compatible_bindings_expose_it(expert_factory, suffix):
+def test_manager_owns_one_pool_and_only_compatible_bindings_expose_it(expert_factory, suffix, resident_substitution):
     manager, runner, layers = _make_pool_runner(expert_factory)
     runner.ascend_config.expert_offload_config = ExpertOffloadConfig(
-        enabled=True, num_device_experts=84, protected_positions=2, suffix_experts=suffix
+        enabled=True,
+        num_device_experts=84,
+        protected_positions=2,
+        suffix_experts=suffix,
+        resident_substitution=resident_substitution,
     )
     initialize = getattr(manager, "initialize_dspark_expert_pool", None)
     assert callable(initialize), "The offload manager must initialize its shared pool"
@@ -96,6 +101,8 @@ def test_manager_owns_one_pool_and_only_compatible_bindings_expose_it(expert_fac
     pool = manager.dspark_expert_pool
     assert isinstance(pool, DSparkExpertPool)
     assert pool.protected_positions == 2 and pool.suffix_experts == suffix
+    # The graph callback is the only consumer that reads roles off the execution stream.
+    assert pool.replay_roles is resident_substitution
     assert pool is manager.dspark_expert_pool
     assert layers[0]._expert_offload_binding.dspark_expert_pool is pool
     assert layers[1]._expert_offload_binding.dspark_expert_pool is None
