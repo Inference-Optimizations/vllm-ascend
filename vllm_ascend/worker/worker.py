@@ -550,6 +550,12 @@ class NPUWorker(GPUWorker):
         super().finish_weight_update()
         self._refresh_after_weight_update()
 
+    def report_expert_cache_stats(self) -> str | None:
+        """Log this worker's decode expert cache statistics and return the table."""
+        from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
+
+        return expert_offload.report_cache_stats(self.model_runner)
+
     def shutdown(self) -> None:
         model = getattr(getattr(self, "model_runner", None), "model", None)
         close_engram = getattr(model, "close_shared_engram", None)

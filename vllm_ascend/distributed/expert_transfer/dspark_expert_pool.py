@@ -51,7 +51,7 @@ def supports_router(layer) -> bool:
         and router.custom_routing_function is None
         and router.num_expert_group in (None, 1)
         and router.topk_group in (None, 1)
-        and layer.log2phy is None
+        and getattr(layer, "log2phy", None) is None
         and not getattr(layer, "mix_placement", False)
     )
 
