@@ -77,7 +77,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `engram_config` | dict | `None` | Engram storage options with an optional `embedded_pool` or `standalone_pool`. Without either pool, preserve the existing local storage path. See <a href="#engram_config">engram_config</a>. |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
-| `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
+| `expert_offload_config` | dict | `{}` | Single-device MoE expert offload, with optional lossy DSpark expert-pool routing and optional lossy resident-expert substitution. See <a href="#expert_offload_config">expert_offload_config</a>. |
 | `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
 
 The details of each configuration option are as follows:
@@ -105,13 +105,6 @@ without DSpark raises an error.
 The pool supports compatible `sqrtsoftplus` routers with the model-specific
 TopK, checkpoint-native DSpark, eager drafting, and fixed verification.
 
-Resident-expert substitution keeps exact offload, and logs that it has, on any layer whose
-router does not rank every expert on one shared score — hash routing, a vision bias, an
-unsupported scoring function, group-selected routing, or checkpoint-level
-`expert_substitution` — and on rows whose experts the DSpark pool restricted. It is
-unrelated to vLLM's `expert_substitution`, which replaces checkpoint experts with constant
-outputs.
-
 ```bash
 --additional-config '{"expert_offload_config":{"enabled":true,"num_device_experts":84,"protected_positions":2,"suffix_experts":2}}'
 ```
@@ -128,6 +121,13 @@ profiling, and incompatible routers use native routing.
 
 For the algorithm, input constraints, and tests, see the
 [expert-pool operator document](https://github.com/vllm-project/vllm-ascend/blob/159767fb7d15bdc21002737c459fe35d1fb4535c/vllm_ascend/ops/triton/docs/deepseek_expert_pool.md).
+
+Resident-expert substitution keeps exact offload, and logs that it has, on any layer whose
+router does not rank every expert on one shared score — hash routing, a vision bias, an
+unsupported scoring function, group-selected routing, or checkpoint-level
+`expert_substitution` — and on rows whose experts the DSpark pool restricted. It is
+unrelated to vLLM's `expert_substitution`, which replaces checkpoint experts with constant
+outputs.
 
 <span id="engram_config"></span>**engram_config: local storage and shared pools**
 
