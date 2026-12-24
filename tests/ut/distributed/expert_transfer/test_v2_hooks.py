@@ -226,7 +226,7 @@ def test_execute_preserves_dummy_pool_and_restores_decode_phase(load_hook_class)
         assert events[-1] == ("parent_execute", dummy, profile)
 
 
-@pytest.fixture(params=[QuantType.W4A8MXFP, QuantType.W8A8MXFP])
+@pytest.fixture(params=[QuantType.W4A8MXFP, QuantType.W8A8MXFP, QuantType.W4A8, QuantType.W8A8])
 def quant_methods(monkeypatch, request):
     scheme = SimpleNamespace(
         quant_type=request.param,

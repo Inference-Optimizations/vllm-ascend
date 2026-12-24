@@ -85,9 +85,10 @@ The details of each configuration option are as follows:
 <span id="expert_offload_config"></span>**expert_offload_config**
 
 Single-device expert offload keeps part of the MoE expert weights in CPU memory
-and loads selected experts onto the device. It requires ModelRunner V2, compatible
-quantized expert layers, and Ascend 950 hardware. Tensor, data, pipeline, expert,
-and context parallelism are not supported by this offload path.
+and loads selected experts onto the device. It requires ModelRunner V2 and a
+compatible quantized expert layer: W4A8-MXFP or W8A8-MXFP on Ascend 950, or W4A8
+or W8A8 on Ascend A2 and A3. Tensor, data, pipeline, expert, and context
+parallelism are not supported by this offload path.
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |

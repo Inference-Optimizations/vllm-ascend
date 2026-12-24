@@ -63,11 +63,68 @@ class TorchExpertTransfer:
                     destination_weights[name][destination_slot].copy_(tensor[source_slot])
 
     @staticmethod
+    def _validate_pool(name, pool, expert_bytes, indices, role) -> None:
+        """Refuse a pool that ``index * expert_bytes`` cannot address.
+
+        ``role`` names the pool in the error: the destination of this batch's
+        copies, or the resident pool a device-to-device copy reads from.
+        """
+        slots = pool.shape[0]
+        pool_bytes = pool.untyped_storage().nbytes()
+        # Both ends are addressed from the storage base rather than from the tensor,
+        # so a pool that begins further into its storage has every copy land early.
+        if pool.storage_offset() != 0:
+            raise ValueError(
+                f"expert offload {role} pool for {name} starts at storage offset {pool.storage_offset()}; "
+                f"copies address it from the storage base"
+            )
+        if slots * expert_bytes != pool_bytes:
+            raise ValueError(
+                f"expert offload {role} pool geometry mismatch for {name}: "
+                f"{slots} slots x {expert_bytes} B = {slots * expert_bytes} B, but the pool holds {pool_bytes} B "
+                f"(shape={tuple(pool.shape)} dtype={pool.dtype} stride={tuple(pool.stride())}); "
+                f"index * expert_bytes does not address this allocation"
+            )
+        for index in indices:
+            if not 0 <= index < slots:
+                raise ValueError(f"expert offload {role} slot {index} out of range for {name} with {slots} slots")
+
+    @staticmethod
     def _copy_parameters(host_store, destination_weights, expert_loads, resident_weights, resident_loads):
         parameters: list[tuple[int, int, int, int]] = []
         for name, prepared in host_store.prepared.items():
             destination = destination_weights[name].untyped_storage().data_ptr()
             expert_bytes = prepared.expert_bytes
+            # Both ends are computed as base + index * expert_bytes, so the slot
+            # count and the stride have to address the allocation exactly.
+            TorchExpertTransfer._validate_pool(
+                name,
+                destination_weights[name],
+                expert_bytes,
+                [slot for _, slot in expert_loads] + [dst for _, dst in resident_loads],
+                "destination",
+            )
+            if resident_loads:
+                # The same expert_bytes indexes the resident pool, so it has to
+                # share the destination's stride, not merely its shape.
+                TorchExpertTransfer._validate_pool(
+                    name, resident_weights[name], expert_bytes, [src for src, _ in resident_loads], "resident"
+                )
+            for expert_id, _ in expert_loads:
+                # divmod maps an out-of-range id onto a real row of the wrong chunk,
+                # which the byte-range check below cannot tell from a correct one.
+                if not 0 <= expert_id < prepared.num_experts:
+                    raise ValueError(
+                        f"expert offload host source expert {expert_id} out of range for {name} "
+                        f"with {prepared.num_experts} experts"
+                    )
+                chunk, row = prepared.source_chunk(expert_id)
+                if (row + 1) * expert_bytes > chunk.untyped_storage().nbytes():
+                    raise ValueError(
+                        f"expert offload host source out of range for {name} expert {expert_id}: "
+                        f"row {row} ends at {(row + 1) * expert_bytes} B, past a chunk of "
+                        f"{chunk.untyped_storage().nbytes()} B"
+                    )
             copies = []
             for expert_id, slot in expert_loads:
                 chunk, row = prepared.source_chunk(expert_id)

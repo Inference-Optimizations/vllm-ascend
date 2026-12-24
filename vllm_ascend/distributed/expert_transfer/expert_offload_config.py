@@ -36,8 +36,13 @@ def validate_expert_offload_config(
         raise ValueError("DSpark expert-pool routing requires enabled expert offload")
     if not expert_offload_config.enabled:
         return
-    if get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED:
-        raise ValueError("expert offload currently requires Ascend 950 (A5) hardware")
+    # The family is the coarse gate; the servable quantization schemes are decided
+    # per layer by the expert adapter registry.
+    if get_current_hardware_profile().device_adaptor_family not in (
+        DeviceAdaptorFamily.FP8_OPTIMIZED,
+        DeviceAdaptorFamily.STANDARD,
+    ):
+        raise ValueError("expert offload requires an Ascend device in the STANDARD or FP8_OPTIMIZED adaptor family")
     if not vllm_config.model_config.enforce_eager:
         from vllm.config.compilation import CompilationMode, CUDAGraphMode
 

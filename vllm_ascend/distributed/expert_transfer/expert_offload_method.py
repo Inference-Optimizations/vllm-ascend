@@ -9,7 +9,6 @@ import torch
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.quantization.method_adapters import AscendFusedMoEMethod
-from vllm_ascend.quantization.quant_type import QuantType
 
 if TYPE_CHECKING:
     from vllm_ascend.ascend_config import ExpertOffloadConfig
@@ -27,9 +26,12 @@ class ExpertOffloadMoEMethod(AscendFusedMoEMethod):
                 "selected quantization method does not support expert offload; "
                 "a supported Ascend quantized routed-expert scheme is required"
             )
-        if native_method.quant_method.quant_type not in (QuantType.W4A8MXFP, QuantType.W8A8MXFP):
+        from .expert_offload_manager import EXPERT_ADAPTERS
+
+        if native_method.quant_method.quant_type not in EXPERT_ADAPTERS:
             raise ValueError(
-                f"expert offload supports only W4A8-MXFP and W8A8-MXFP; got {native_method.quant_method.quant_type}"
+                f"expert offload has no expert adapter for {native_method.quant_method.quant_type}; "
+                f"supported: {', '.join(sorted(quant.name for quant in EXPERT_ADAPTERS))}"
             )
         super().__init__(native_method.quant_method, moe_config)
         self.expert_offload_config = expert_offload_config

@@ -12,12 +12,23 @@ from vllm_ascend.distributed.expert_transfer.expert_offload_config import (
 )
 
 
-@pytest.fixture(autouse=True)
-def a5_hardware(monkeypatch):
-    profile = SimpleNamespace(device_adaptor_family=DeviceAdaptorFamily.FP8_OPTIMIZED)
+@pytest.fixture(autouse=True, params=[DeviceAdaptorFamily.FP8_OPTIMIZED, DeviceAdaptorFamily.STANDARD])
+def offload_hardware(monkeypatch, request):
+    profile = SimpleNamespace(device_adaptor_family=request.param)
     monkeypatch.setattr(
         "vllm_ascend.distributed.expert_transfer.expert_offload_config.get_current_hardware_profile", lambda: profile
     )
+
+
+def test_compatibility_family_is_refused(monkeypatch):
+    profile = SimpleNamespace(device_adaptor_family=DeviceAdaptorFamily.COMPATIBILITY)
+    monkeypatch.setattr(
+        "vllm_ascend.distributed.expert_transfer.expert_offload_config.get_current_hardware_profile", lambda: profile
+    )
+    vc, ac = make_configs()
+    config = ExpertOffloadConfig(enabled=True, num_device_experts=4)
+    with pytest.raises(ValueError, match="STANDARD or FP8_OPTIMIZED"):
+        validate_expert_offload_config(config, vc, ac)
 
 
 def make_configs():

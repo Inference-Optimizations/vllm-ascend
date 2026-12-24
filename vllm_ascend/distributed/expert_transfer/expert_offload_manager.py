@@ -17,6 +17,9 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
+from vllm_ascend.quantization.quant_type import QuantType
+from vllm_ascend.utils import COMPRESSED_TENSORS_METHOD
+
 from .expert_cache_stats import ExpertCacheStats
 from .expert_offload_config import validate_expert_offload_layer
 from .expert_offload_utils import ExpertMapBuffer, ExpertWeightView, PreparedExpertTensor
@@ -32,11 +35,20 @@ ACL_MEMCPY_DEVICE_TO_HOST = 2
 EXPERTS_PER_HOST_CHUNK = 32
 
 
-class MXFPExpertAdapter:
-    """Reuse native MXFP post-processing for bounded expert chunks."""
+class ExpertAdapter:
+    """Reuse native post-processing for bounded expert chunks.
 
-    tensor_names: tuple[str, ...] = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
-    output_names: tuple[str, ...] = tensor_names
+    ``tensor_names`` are the scheme's own per-expert checkpoint parameters, sliced
+    out of the host store and fed through ``process_weights_after_loading``.
+    ``output_names`` are the tensors that method leaves behind for ``apply`` to
+    read, and they are the ones given a device slot. A name ``apply`` reads but
+    ``output_names`` omits is served from the still-CPU parent layer through
+    ``ExpertWeightView.__getattr__``, which is silent, so the two tuples are
+    derived from the scheme's own source rather than guessed.
+    """
+
+    tensor_names: tuple[str, ...] = ()
+    output_names: tuple[str, ...] = ()
 
     def __init__(self, layer, quant_scheme):
         self.quant_scheme = quant_scheme
@@ -67,6 +79,70 @@ class MXFPExpertAdapter:
         return {name: getattr(temporary_layer, name).detach() for name in self.output_names}
 
 
+class MXFPExpertAdapter(ExpertAdapter):
+    """MXFP schemes carry the block scale and nothing else per expert."""
+
+    tensor_names: tuple[str, ...] = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
+    output_names: tuple[str, ...] = tensor_names
+
+
+class W4A8ExpertAdapter(ExpertAdapter):
+    """A2/A3 W4A8 adds the per-channel scale bias both grouped GEMMs read.
+
+    The tuple is the one ``AscendW4A8DynamicFusedMoEMethod`` itself lists in
+    ``process_weights_after_loading``. ``w13_weight_offset`` and
+    ``w2_weight_offset`` are created by the loader and read by nothing in the MoE
+    path, so they stay out: carrying them would reserve a device slot per expert
+    for bytes no kernel consumes.
+    """
+
+    tensor_names: tuple[str, ...] = (
+        "w13_weight",
+        "w2_weight",
+        "w13_weight_scale",
+        "w2_weight_scale",
+        "w13_scale_bias",
+        "w2_scale_bias",
+    )
+    output_names: tuple[str, ...] = tensor_names
+
+    def __init__(self, layer, quant_scheme):
+        super().__init__(layer, quant_scheme)
+        if getattr(quant_scheme, "quant_method", None) == COMPRESSED_TENSORS_METHOD:
+            # ModelSlim loads both scale biases; LLM-Compressor derives them during
+            # conversion, so only there are they an output and not an input.
+            self.tensor_names = tuple(name for name in self.tensor_names if not name.endswith("_scale_bias"))
+
+
+class W8A8ExpertAdapter(ExpertAdapter):
+    """A2/A3 W8A8 is the one scheme whose inputs and outputs differ.
+
+    ``process_weights_after_loading`` reshapes ``w13_weight_offset`` and
+    ``w2_weight_offset`` in place, so they have to be present on the converted
+    layer, and it derives ``w13_weight_scale_fp32``, which ``_get_mlp_weights``
+    is the only reader of. The offsets and the pre-conversion ``w13_weight_scale``
+    are read nowhere after conversion and get no device slot.
+    """
+
+    tensor_names: tuple[str, ...] = (
+        "w13_weight",
+        "w2_weight",
+        "w13_weight_scale",
+        "w13_weight_offset",
+        "w2_weight_scale",
+        "w2_weight_offset",
+    )
+    output_names: tuple[str, ...] = ("w13_weight", "w2_weight", "w13_weight_scale_fp32", "w2_weight_scale")
+
+
+EXPERT_ADAPTERS: dict[QuantType, type[ExpertAdapter]] = {
+    QuantType.W4A8MXFP: MXFPExpertAdapter,
+    QuantType.W8A8MXFP: MXFPExpertAdapter,
+    QuantType.W4A8: W4A8ExpertAdapter,
+    QuantType.W8A8: W8A8ExpertAdapter,
+}
+
+
 class HostExpertStore:
     """Owned checkpoint tensors and prepared physical bytes."""
 
@@ -83,7 +159,7 @@ class HostExpertStore:
             # Own the CPU bytes independently of the checkpoint mmap.
             self.tensors[name] = tensor.pin_memory() if pin_memory else tensor.clone()
 
-    def convert_to_native_layout(self, adapter, device) -> None:
+    def convert_to_native_layout(self, adapter, device, destination_weights=None) -> None:
         """Convert each expert once, retaining its complete physical storage on CPU.
 
         Only one conversion bundle is live on the NPU. Physical copies bypass
@@ -91,11 +167,34 @@ class HostExpertStore:
         Native tensors must start at their storage base and have a consistent
         physical size across experts; zero-offset layout views are supported.
         Raw checkpoint tensors are retired after the complete layer succeeds.
+
+        ``expert_bytes`` is the physical per-expert size, padding included, and it
+        is read from ``destination_weights`` -- the device pool these bytes are
+        copied into -- rather than measured on the converted tensor. That pool is
+        what every ``base + index * expert_bytes`` in ``TorchExpertTransfer``
+        indexes, so its own per-expert stride cannot disagree with the arithmetic.
+        Measuring the source instead requires knowing what ``get_storage_size``
+        counts, and that is not fixed across toolchains: on CANN 9.2.1 with
+        torch_npu 2.10 it reports elements for an ND tensor and bytes for a
+        FRACTAL_NZ one, so multiplying by ``element_size()`` over-counts a
+        native-format tensor by its element size -- a factor of one for the
+        single-byte dtypes MXFP and W8A8 pack into, and four for W4A8's
+        int32-packed weights. A later stack may count differently again; the
+        pool's stride is the same number under either convention.
+
+        A stride is a byte count and says nothing about how either side reads those
+        bytes, so the layout the copy relies on is checked directly against the pool:
+        same dtype, same per-expert shape, same native format.
+
+        ``destination_weights`` is optional for the CPU contract tests, which build
+        their destination afterwards and have no native format for the units to be
+        ambiguous about; every NPU caller passes the pool.
         """
         import acl  # type: ignore[import-not-found]
         import torch_npu
 
         prepared: dict[str, PreparedExpertTensor] = {}
+        source_sizes: dict[str, int] = {}
         for expert_id in range(self.num_experts):
             expert_weights = adapter.load_experts(self, (expert_id,), device)
             # Loading only: complete format conversion before reading its storage.
@@ -108,12 +207,82 @@ class HostExpertStore:
                         f"expert offload requires zero-offset native tensors; {name} for expert {expert_id} "
                         f"has storage offset {tensor.storage_offset()}"
                     )
-                expert_bytes = int(torch_npu.get_storage_size(tensor)) * tensor.element_size()
-                if not 0 < expert_bytes <= tensor.untyped_storage().nbytes():
-                    raise ValueError(f"invalid native storage size for {name} of expert {expert_id}: {expert_bytes}")
-                if expert_id > 0 and expert_bytes != prepared[name].expert_bytes:
-                    raise ValueError(f"inconsistent native expert storage size for {name} of expert {expert_id}")
+                source_bytes = tensor.untyped_storage().nbytes()
+                if destination_weights is None:
+                    expert_bytes = int(torch_npu.get_storage_size(tensor)) * tensor.element_size()
+                else:
+                    pool = destination_weights[name]
+                    pool_bytes = pool.untyped_storage().nbytes()
+                    # The stride is read from the whole allocation and every copy addresses
+                    # the pool from its storage base, so a pool that begins further into its
+                    # storage would report a stride for bytes outside it.
+                    if pool.storage_offset() != 0:
+                        raise ValueError(
+                            f"expert offload pool for {name} starts at storage offset {pool.storage_offset()}; "
+                            f"the per-expert stride is read from the whole allocation"
+                        )
+                    # A pool that is not a whole number of bytes per slot has no
+                    # stride to read, and truncating would only defer the error.
+                    if pool_bytes % pool.shape[0]:
+                        raise ValueError(
+                            f"expert offload pool for {name} holds {pool_bytes} B across {pool.shape[0]} slots, "
+                            f"which is not a whole number of bytes per expert"
+                        )
+                    expert_bytes = pool_bytes // pool.shape[0]
+                    # The stride is a byte count and carries neither dtype nor format, so
+                    # the agreement the copy relies on is checked against the pool directly.
+                    if (
+                        tensor.dtype != pool.dtype
+                        or tensor.shape[1:] != pool.shape[1:]
+                        or torch_npu.get_npu_format(tensor) != torch_npu.get_npu_format(pool)
+                    ):
+                        raise ValueError(
+                            f"expert offload pool and converted expert disagree on the layout of {name} for "
+                            f"expert {expert_id}: expert shape={tuple(tensor.shape)} dtype={tensor.dtype} "
+                            f"format={torch_npu.get_npu_format(tensor)} against a pool of "
+                            f"shape={tuple(pool.shape)} dtype={pool.dtype} "
+                            f"format={torch_npu.get_npu_format(pool)}"
+                        )
+                # The device-to-host copy below reads expert_bytes from this tensor,
+                # so a slot the source cannot fill is the pool and the scheme disagreeing.
+                if not 0 < expert_bytes <= source_bytes:
+                    raise ValueError(
+                        f"invalid native storage size for {name} of expert {expert_id}: {expert_bytes} "
+                        f"against a {source_bytes} B converted expert "
+                        f"(shape={tuple(tensor.shape)} dtype={tensor.dtype} "
+                        f"format={torch_npu.get_npu_format(tensor)})"
+                    )
+                # Native padding is produced per conversion, so a uniform physical size is a
+                # property to check rather than one to assume.
+                # The host chunks are allocated once, from expert 0, and each copy writes this
+                # expert's stride into a row of that width, so both the measured stride and the
+                # physical size have to hold across experts. Where the stride is read from the
+                # pool it cannot vary, and only the second comparison can fire.
+                if expert_id > 0 and (
+                    source_bytes != source_sizes[name] or expert_bytes != prepared[name].expert_bytes
+                ):
+                    raise ValueError(
+                        f"inconsistent native expert storage size for {name} of expert {expert_id}: "
+                        f"{expert_bytes} B of {source_bytes} B against {prepared[name].expert_bytes} B "
+                        f"of {source_sizes[name]} B for expert 0"
+                    )
                 if expert_id == 0:
+                    source_sizes[name] = source_bytes
+                    # The source formula is reported alongside the stride actually used.
+                    # The two can differ by element_size on a native-format tensor,
+                    # depending on what this toolchain's get_storage_size counts.
+                    logger.debug(
+                        "[EXPERT-OFFLOAD-GEOM] %s: shape=%s dtype=%s format=%s storage_nbytes=%d "
+                        "get_storage_size=%d expert_bytes=%d (source formula gives %d)",
+                        name,
+                        tuple(tensor.shape),
+                        tensor.dtype,
+                        torch_npu.get_npu_format(tensor),
+                        source_bytes,
+                        int(torch_npu.get_storage_size(tensor)),
+                        expert_bytes,
+                        int(torch_npu.get_storage_size(tensor)) * tensor.element_size(),
+                    )
                     # The host allocator rounds large pinned allocations up to a
                     # power of two. Splitting 288 experts into 32-expert chunks
                     # avoids reserving space for 512 experts in every GLM layer.
@@ -210,7 +379,7 @@ class LayerOffloadBinding:
         # score, so its hit rate is a different quantity and is reported separately.
         self.reports_cache_stats = not layer.moe_config.has_hash_routing
         self.device = torch.device(layer.moe_config.device)
-        self.adapter = MXFPExpertAdapter(layer, quant_scheme)
+        self.adapter = EXPERT_ADAPTERS[quant_scheme.quant_type](layer, quant_scheme)
         self.host_store = HostExpertStore(layer, self.adapter.tensor_names)
         self.slot_to_expert: tuple[int, ...]
         self.manager: ExpertOffloadManager | None = None
@@ -280,7 +449,7 @@ class LayerOffloadBinding:
         self.resident = self.adapter.load_experts(self.host_store, range(self.num_slots), self.device)
         if self.device.type == "npu":
             torch.npu.current_stream(self.device).synchronize()
-            self.host_store.convert_to_native_layout(self.adapter, self.device)
+            self.host_store.convert_to_native_layout(self.adapter, self.device, self.resident)
         self.mapping = ExpertMapBuffer(self.num_experts, self.device)
         # Capturable descriptors bound route entries by the resident capacity.
         self.topk_ids_cpu = torch.empty(
@@ -295,9 +464,15 @@ class LayerOffloadBinding:
             self.topk_weights_cpu = torch.empty(
                 self.num_slots, dtype=torch.float32, device="cpu", pin_memory=self.device.type == "npu"
             )
-        # Preserve Parameter objects and their loader metadata.
+        # Preserve Parameter objects and their loader metadata. An output the scheme
+        # derives during conversion has no parameter behind it and is attached as a
+        # plain tensor, which is what the native post-processing leaves as well.
         for name, tensor in self.resident.items():
-            getattr(layer, name).data = tensor
+            parameter = getattr(layer, name, None)
+            if isinstance(parameter, torch.nn.Parameter):
+                parameter.data = tensor
+            else:
+                setattr(layer, name, tensor)
         self.slot_to_expert = tuple(range(self.num_slots))
         # The map's -1 means "no slot holds this expert", which has to be true from the start
         # and not only once a load has published it.
