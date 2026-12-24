@@ -1,22 +1,113 @@
 #!/usr/bin/env bash
-# Serve a MoE checkpoint on ONE Ascend 950 (A5) card with expert offload and
-# measure accuracy / TPOT through AISBench.
+# Serve a MoE checkpoint on ONE Ascend card with expert offload and measure
+# accuracy / TPOT through AISBench.
 #
+# ───────────────────────────── what it serves ────────────────────────────────
+# Three facts decide how a checkpoint is served, and the checkpoint itself carries
+# all three: which FAMILY it is, which SCHEME its routed experts were quantized to,
+# and which DRAFT HEAD it ships. PROFILE, HW and MTP are the three knobs. Each
+# resolves itself from the checkpoint, and each can be pinned by hand instead.
+#
+#   PROFILE           checkpoint                       HW  scheme     MTP=auto
+#   dsv4-mxfp         DeepSeek-V4-Flash-0731           a5  w4a8-mxfp  2 dspark
+#   dsv4-w8a8         DeepSeek-V4-Flash-0731-w8a8      a3  w8a8       2 dspark
+#   dsv4-w4a8-mtp     DeepSeek-V4-Flash-w4a8-mtp       a3  w4a8       1 mtp
+#   dsv4-w4a8-dspark  DeepSeek-V4-Flash-DSpark-w4a8-*  a3  w4a8       2 dspark
+#   glm53-mxfp8       GLM-5.3-Flash-w8a8-mxfp8         a5  w8a8-mxfp  1 mtp
+#   glm53-w8a8        GLM-5.3-Flash-w8a8               a3  w8a8       1 mtp
+#   glm53-w4a8        GLM-5.3-Flash-w4a8               a3  w4a8       1 mtp
+#   generic           anything else                    —   as read    as read
+#
+# PROFILE=auto picks the row from the checkpoint DIRECTORY NAME, because every fact
+# in it is published per checkpoint. The probe then reads the scheme and the draft
+# head out of config.json and quant_model_description.json and warns wherever the
+# two disagree, so a renamed or repackaged directory shows up before the launch.
+# Pin PROFILE to any row to serve a directory whose name does not say what it is.
+#
+# Where the rows come from. The four released checkpoints are section 3.1 of
+# docs/source/tutorials/models/DeepSeek-V4-Flash.md and GLM5.3-Flash.md; HW=a2
+# serves the A3 ones on A2 too, differing only in block size. The three community
+# W4A8 rows are ModelScope checkpoints: gdydems/DeepSeek-V4-Flash-w4a8-mtp,
+# UploadWeight/DeepSeek-V4-Flash-DSpark-w4a8-test1, and for GLM both
+# macdoor/GLM-5.3-Flash-w4a8 and japanufo/glm-5.3-flash-w4a8-Ascend, which are
+# msModelSlim W4A8 for 910B. The japanufo one keeps three sensitive layers at W8A8,
+# so its experts report two schemes; offload binds an adapter per layer and serves
+# that, and only the single slot count spanning both widths is worth a warning.
+#
+# DeepSeek-V4-Flash-0731 is the row to read twice: its config.json declares
+# quant_method fp8, but that covers the LINEARS. DeepseekV4FP8Config sends the
+# routed experts to the FP8_METHOD/ds_w4a8_moe scheme whenever expert_dtype is fp4,
+# which is its default and what the checkpoint says, and that scheme is
+# QuantType.W4A8MXFP. So the 950DT release is offloadable, not FP8-block.
+#
+# The checkpoints are NOT interchangeable between the hardware columns, and
+# neither are the KV, indexer and SSM dtypes they are served with — which is the
+# whole reason HW exists. Any other checkpoint runs as PROFILE=generic: it serves,
+# but no profile knob is filled for it, so OFFLOAD=1 then needs NUM_DEVICE_EXPERTS
+# by hand.
+#
+# ── the quantization axis ────────────────────────────────────────────────────
+# Expert offload serves exactly four MoE schemes and refuses every other one by
+# adapter lookup before a layer is bound: w4a8-mxfp and w8a8-mxfp on the
+# FP8_OPTIMIZED device family (950/A5), w4a8 and w8a8 on the STANDARD family
+# (A2, A3, A6). So fp8-block, w4a4-mxfp, w4a16 and an unquantized checkpoint
+# serve but cannot be offloaded, and the preflight says so before launching
+# rather than at the first routed layer. The scheme also IS the hardware column:
+# MXFP and FP8 weights are 950DT, integer weights are A2/A3.
+#
+# The scheme read is the BACKBONE's routed experts. A description file carries the
+# draft head's experts beside them (mtp.*.experts.* next to layers.N.ffn.experts.*)
+# and may quantize them differently; only the backbone is offloaded. The file's
+# model-wide model_quant_type is not read at all -- a W4A8 checkpoint whose dense
+# linears are W8A8 declares W8A8_DYNAMIC there, which is the wrong answer for its
+# experts.
+#
+# ── the speculative-decoding axis ────────────────────────────────────────────
+# The draft head is a property of the checkpoint, not of the family: DeepSeek-V4
+# checkpoints exist with a DSpark block drafter and with an ordinary MTP head.
+# MTP=auto reads which one is there — dspark_target_layer_ids in config.json for
+# DSpark, a positive num_nextn_predict_layers for MTP — and serves it. Offload
+# admits a narrower set than the engine does: the DSpark draft of a DeepSeek V4
+# checkpoint and the MTP head of a GLM-5.3-Flash one, and nothing else. A
+# DeepSeek V4 checkpoint carrying an MTP head therefore speculates only with
+# OFFLOAD=0, and MTP=auto drops the drafter rather than failing the launch.
+#
+# Tensor, data, pipeline, expert and context parallelism are each refused by the
+# offload admission check, so this is a one-card harness by construction rather
+# than by choice.
+#
+# ───────────────────────────── how to run it ─────────────────────────────────
 #   source <your CANN + vllm env script>      # REQUIRED, in this same shell
-#   CARD=2 PORT=1161 TASKS=gpqa RUN=perf ./moe_offload_aisbench.sh
-#   MODEL=/models/GLM-5.3-Flash-w8a8-mxfp8 MTP=auto ./...
-#   MODEL=/models/DeepSeek-V4-Flash MTP=auto ./...
-#   SUBST=1 CACHE_STATS=1 TASKS=gsm8k RUN=acc ./...                # substitution accuracy
-#   POOL=1 TASKS=gsm8k RUN=acc ./...                               # upstream expert pool
-#   POOL=1 SUBST=1 TASKS=gsm8k RUN=acc ./...                       # both together
-#   DRY_RUN=1 ./...                           # print the plan, launch nothing
+#   ./moe_offload_aisbench.sh                 # MODEL default, TASKS default, RUN=both
 #
+#   MODEL=/models/DeepSeek-V4-Flash-0731-w8a8 ./...        # A3 DSv4   (HW resolves to a3)
+#   MODEL=/models/GLM-5.3-Flash-w8a8 MTP=auto ./...        # A3 GLM, with its drafter
+#   MODEL=/models/GLM-5.3-Flash-w8a8-mxfp8 MTP=auto ./...  # 950DT GLM (HW resolves to a5)
+#   MODEL=/models/DeepSeek-V4-Flash-w4a8-mtp MTP=auto ./...        # W4A8, drafter dropped
+#   MODEL=/models/DeepSeek-V4-Flash-w4a8-mtp MTP=auto OFFLOAD=0 ./...   # W4A8 with its MTP
+#   MODEL=/data/ckpt PROFILE=glm53-w4a8 MTP=auto ./...     # a row pinned for a renamed dir
+#   HW=a2 MODEL=/models/DeepSeek-V4-Flash-0731-w8a8 ./...  # same checkpoint, A2 block size
+#   CARD=2 PORT=1161 TASKS=gpqa RUN=perf ./...             # second card, performance pass
+#   SUBST=1 CACHE_STATS=1 TASKS=gsm8k RUN=acc ./...        # substitution accuracy
+#   POOL=1 TASKS=gsm8k RUN=acc ./...                       # upstream expert pool
+#   POOL=1 SUBST=1 TASKS=gsm8k RUN=acc ./...               # both together
+#   OFFLOAD=0 ./...                                        # all experts resident, the baseline
+#   DRY_RUN=1 ./...                                        # print the plan, launch nothing
+#
+# RUN is acc, perf or both. TASKS is a space-separated subset of the task table
+# near the bottom of this file, which is also where each task's dataset, sample
+# count and generation settings live. serve.log, the run log, the generated
+# AISBench configs and the results all land under OUT_DIR.
+#
+# ──────────────────────────── how the defaults work ──────────────────────────
 # Every knob is a default: set it in the environment, don't edit this file.
-# The knobs whose right value is a property of the CHECKPOINT rather than of the
-# measurement — slot count, context length, KV and indexer dtypes, block size,
-# quantization, the multimodal budget, the drafter — carry the literal `profile`
-# below, and the profile table further down fills them from what the model's own
-# config.json says it is. PROFILE picks that row by hand.
+# The knobs whose right value is a property of the CHECKPOINT and the CARD rather
+# than of the measurement — slot count, context length, KV, indexer and SSM state
+# dtypes, block size, quantization, the multimodal budget, the drafter — carry
+# the literal `profile` below, and the profile table further down fills them from
+# what the model's own config.json says it is. PROFILE picks the family row and
+# HW the hardware column; each can be set by hand, and auto resolves PROFILE from
+# model_type, and HW from the dtype the checkpoint's own expert scheme names.
 set -uo pipefail
 
 # ═════════════════════════════════ EDIT HERE ═════════════════════════════════
@@ -27,6 +118,15 @@ MODEL="${MODEL:-/models/DeepSeek-V4-Flash}"
 # of the checkpoint; generic leaves every one of them to the engine, and is what a
 # checkpoint that neither row describes gets.
 PROFILE="${PROFILE:-auto}"
+# Which COLUMN of that table fills them. The two columns differ in the KV, indexer
+# and SSM dtypes their tutorials serve each checkpoint with, and those are not
+# interchangeable: fp8 KV on A3 is refused at startup, and int8 KV on 950DT gives up
+# the C8 configuration the mxfp8 checkpoint was quantized for. auto reads it off the
+# checkpoint, since the expert scheme is the same fact: MXFP weights are 950DT, plain
+# int8 weights are A2/A3. a2 differs from a3 only where a tutorial gives it its own
+# value. There is no 310P column — the COMPATIBILITY family has no quantized
+# routed-expert scheme for offload to wrap.
+HW="${HW:-auto}"
 SERVED_NAME="${SERVED_NAME-profile}"
 TOKENIZER="${TOKENIZER:-${MODEL}}"
 DATASETS_CACHE="${DATASETS_CACHE:-${HOME}/moe_benchmarks}"   # absolute
@@ -123,12 +223,18 @@ BLOCK_SIZE="${BLOCK_SIZE-profile}"
 # — mxfp4 is refused by the DeepSeek V4 indexer, and the card's `use_fp4_indexer_cache`
 # key does not exist in this vllm at all.
 INDEXER_KV_DTYPE="${INDEXER_KV_DTYPE-profile}"
+# Mamba/SSM state cache dtype, for the hybrid-attention checkpoints that have one.
+# Empty = auto (the engine takes the model dtype). The GLM-5.3-Flash A3 example pins
+# bfloat16; nothing in the 950DT examples sets it.
+MAMBA_SSM_DTYPE="${MAMBA_SSM_DTYPE-profile}"
 
 # ── speculative decoding ────────────────────────────────────────────────────
-# auto = the drafter this checkpoint ships, from its profile. The numbers stay for
-# pinning one explicitly, and offload admits exactly one of them per model, so a
-# number that does not match the checkpoint is refused below rather than at launch.
-MTP="${MTP:-0}"                           # 0 off | auto | 1 mtp (GLM-5.3) | 2 dspark (V4)
+# auto = the drafter this checkpoint itself carries, read out of its config.json
+# rather than assumed from its family, since DeepSeek-V4 checkpoints ship either
+# kind. The numbers stay for pinning one explicitly; one that the checkpoint does
+# not carry, or that offload does not admit for it, is refused below rather than
+# at launch.
+MTP="${MTP:-0}"                           # 0 off | auto | 1 mtp | 2 dspark
 NUM_SPEC_TOKENS="${NUM_SPEC_TOKENS:-}"    # empty = method default
 # Colonless ${VAR-default}: an explicitly EMPTY value is meaningful here (it omits
 # the key and lets vllm decide), so it must not fall back to greedy.
@@ -331,7 +437,8 @@ CFG_ROOT="${OUT_DIR}/configs"; CFG_DIR="${CFG_ROOT}/models"
 HEALTH_URL="http://127.0.0.1:${PORT}/health"
 SERVE_PID=""; SERVE_SID=""; TAIL_PID=""
 TOPK=""; NUM_EXPERTS=""; WEIGHT_BYTES=""; MODEL_TYPE=""; CAPTURE_BOUND=""
-ARCH=""; MULTIMODAL=0; QUANT_DESC=0; PROFILE_SPEC=""
+ARCH=""; MULTIMODAL=0; QUANT_DESC=0; QUANT_SCHEME=""; QUANT_KIND=""; SPEC_WIDTH=""
+CKPT_SPEC=""; OFFLOAD_SPEC=""; FAMILY=""; NAME_HW=""; NAME_SCHEME=""; NAME_SPEC=""; SLOT_BITS=""
 # Filled by the preflight from the engine itself, not from this file's assumptions.
 ASCEND_PKG=""; ASCEND_DIR=""; ASCEND_HEAD=""; OFFLOAD_KEYS=""
 
@@ -351,6 +458,7 @@ for v in OFFLOAD THINK ENFORCE_EAGER ENABLE_PREFIX_CACHING ASYNC_SCHED SPEC_EAGE
 # much host RAM the pinned expert store will want.
 if [[ -r "${MODEL}/config.json" ]]; then
   IFS='|' read -r TOPK NUM_EXPERTS WEIGHT_BYTES MODEL_TYPE ARCH MULTIMODAL QUANT_DESC \
+    QUANT_SCHEME SPEC_WIDTH CKPT_SPEC \
     < <(python3 -I - "${MODEL}" <<'PY'
 import json, os, sys
 # `IFS='|' read` takes exactly one LF-terminated line, and the last field is the one
@@ -372,13 +480,157 @@ for index in ("model.safetensors.index.json", "pytorch_model.bin.index.json"):
     if os.path.exists(p):
         names = sorted(set(json.load(open(p)).get("weight_map", {}).values())); break
 names = names or [n for n in os.listdir(d) if n.endswith((".safetensors", ".bin"))]
-print("%s|%s|%s|%s|%s|%d|%d" % (
+# Which scheme the ROUTED EXPERTS were quantized to, read from whichever file the
+# checkpoint declares its quantization in. A ModelSlim one writes a scheme name per
+# quantized parameter, so the experts' own entries are what to read, and its
+# model-wide model_quant_type is the fallback for a description that keys them some
+# other way. Every other checkpoint puts a quantization_config in config.json, which
+# is the file vLLM reads and the reason DeepSeek-V4-Flash-0731 and a
+# compressed-tensors checkpoint need no --quantization flag. One canonical name
+# comes out, because the same name answers two questions: which hardware column the
+# weights belong to, and whether expert offload has an adapter for them.
+#
+# MXFP before bit width, since W8A8_MXFP8 is not a W8A8 scheme. Names come from
+# vllm_ascend/quantization: quant_parser.py, configs/modelslim_config.py and
+# configs/compressed_tensors_config.py, which is also where FLOAT means a parameter
+# ModelSlim left alone.
+CANONICAL = (
+    ("W4A8_MXFP", "w4a8-mxfp"),
+    ("W8A8_MXFP", "w8a8-mxfp"),
+    ("W4A4_MXFP", "w4a4-mxfp"),
+    ("W4A16_MXFP", "w4a16-mxfp"),
+    ("W8A8FP8", "w8a8-fp8"),
+    ("W4A8", "w4a8"),
+    ("W8A8", "w8a8"),
+    ("W4A16", "w4a16"),
+)
+
+
+def canonical(schemes):
+    """One harness name per scheme, '+'-joined when the experts disagree.
+
+    A mixed set is reported rather than reduced: expert offload binds one adapter
+    for the whole layer, so two schemes across the experts is a fact the caller
+    has to see, not one to pick a winner from.
+    """
+    found = set()
+    for scheme in schemes:
+        for probe, name in CANONICAL:
+            if probe in scheme:
+                found.add(name)
+                break
+    return "+".join(sorted(found))
+
+
+def compressed_tensors_schemes(q):
+    """Name each config_group's scheme the way vllm-ascend reads it.
+
+    Close enough to compressed_tensors_config.py for the three questions asked
+    here -- hardware column, offload adapter, what to print -- without repeating
+    its full per-layer resolution: the compression format says whether the group
+    is MXFP, and the bit widths and dtypes say the rest.
+    """
+    out = set()
+    model_format = str(q.get("format", "")).lower()
+    groups = [g for g in (q.get("config_groups") or {}).values() if isinstance(g, dict)]
+    # A checkpoint that quantizes its dense linears and its routed experts
+    # differently lists both here, and only the experts' group is this harness's
+    # business. Fall back to every group when none of them names the experts.
+    experts_only = [
+        g for g in groups
+        if any("expert" in str(target).lower() for target in (g.get("targets") or ()))
+    ]
+    for g in experts_only or groups:
+        w = g.get("weights") or {}
+        a = g.get("input_activations") or {}
+        group_format = str(g.get("format") or model_format).lower()
+        w_bits, a_bits = w.get("num_bits"), a.get("num_bits")
+        w_type = str(w.get("type", "")).lower()
+        a_type = str(a.get("type", "")).lower()
+        if "mxfp4" in group_format:
+            # Weight-only MXFP4 included: the Ascend W4A8 backend quantizes the
+            # activations to MXFP8 at runtime, so only an explicit 4 is W4A4.
+            out.add("W4A4_MXFP4" if a_bits == 4 else "W4A8_MXFP")
+        elif "mxfp8" in group_format:
+            out.add("W8A8_MXFP8")
+        elif w_bits == 4 and a_bits == 8:
+            out.add("W4A8_DYNAMIC")
+        elif w_bits == 8 and a_bits == 8:
+            out.add("W8A8FP8_DYNAMIC" if w_type == "float" and a_type == "float" else "W8A8_DYNAMIC")
+        elif w_bits == 4 and a_bits is None:
+            out.add("W4A16")
+    return out
+
+
+def is_draft(k):
+    """The draft head's own experts, which are not offloaded.
+
+    Its weights sit beside the backbone's in one description -- mtp.0.ffn.experts.*
+    next to layers.N.ffn.experts.* -- and a checkpoint may quantize them to a
+    different scheme than the backbone (keeping the draft at W8A8 while the
+    backbone goes to W4A8 is a published recipe). Only the backbone is offloaded,
+    so only the backbone's scheme is the one to read.
+    """
+    return k.startswith("mtp.") or ".mtp." in k
+
+
+description = os.path.join(d, "quant_model_description.json")
+scheme = ""
+if os.path.exists(description):
+    # Not model_quant_type: a W4A8 checkpoint whose dense linears are W8A8 declares
+    # the model-wide type as W8A8_DYNAMIC, so it names the wrong scheme for the
+    # experts. The experts' own entries are the only ones that answer this.
+    schemes = {
+        str(v).upper()
+        for k, v in json.load(open(description)).items()
+        if isinstance(v, str) and ".experts." in str(k) and not is_draft(str(k))
+    }
+    schemes.discard("FLOAT")
+    scheme = canonical(schemes)
+else:
+    q = c.get("quantization_config") or t.get("quantization_config") or {}
+    scheme = canonical(compressed_tensors_schemes(q))
+    if not scheme:
+        # The native FP8 checkpoints declare the recipe in the method name alone,
+        # and the method covers the LINEARS only: DeepseekV4FP8Config sends the
+        # routed experts to the FP8_METHOD/ds_w4a8_moe scheme when expert_dtype is
+        # fp4, its default, which is QuantType.W4A8MXFP and an offloadable scheme.
+        # mxfp8 before fp8, since it contains it.
+        method = str(q.get("quant_method", "")).lower()
+        expert_dtype = str(key("expert_dtype") or q.get("expert_dtype") or "").lower()
+        if "mxfp8" in method:
+            scheme = "w8a8-mxfp"
+        elif "fp8" in method:
+            if "deepseek_v4" in str(key("model_type") or "").lower() and expert_dtype in ("", "fp4"):
+                scheme = "w4a8-mxfp"
+            else:
+                scheme = "fp8-block"
+
+# Which draft head the checkpoint carries. Not a property of the family: the
+# DeepSeek-V4-Flash checkpoints exist with either. vllm-ascend gates the DSpark
+# draft on dspark_target_layer_ids being present in the TARGET config
+# (patch/platform/patch_speculative_config.py returns early without it) and builds
+# every MTP head from a positive num_nextn_predict_layers, so those two keys are
+# the test. DSpark first: its weights live under the same mtp.* namespace, so a
+# DSpark checkpoint may declare both.
+if key("dspark_target_layer_ids"):
+    spec = "dspark"
+elif (key("num_nextn_predict_layers") or 0) > 0:
+    spec = "mtp"
+else:
+    spec = ""
+print("%s|%s|%s|%s|%s|%d|%d|%s|%s|%s" % (
     key("num_experts_per_tok"),
     key("n_routed_experts", "num_experts", "num_local_experts"),
     sum(os.path.getsize(os.path.join(d, n)) for n in names),
     key("model_type"), arch,
     1 if ("vision_config" in c or arch.endswith("ForConditionalGeneration")) else 0,
-    1 if os.path.exists(os.path.join(d, "quant_model_description.json")) else 0))
+    1 if os.path.exists(description) else 0,
+    scheme,
+    # The DSpark drafter's verification width. The DeepSeek-V4-Flash card says to
+    # take num_speculative_tokens from the checkpoint, and this is where it says it.
+    key("dspark_block_size") if spec == "dspark" else "",
+    spec))
 PY
 )
 elif (( OFFLOAD )); then
@@ -388,40 +640,177 @@ else
             every profile knob falls back to the engine's own default."
 fi
 
+# Which published checkpoint this is. The three facts a profile carries -- family,
+# expert scheme and draft head -- are published per checkpoint, and the directory
+# name is what the caller has in hand, so auto reads the name. The probe above read
+# the same facts out of the checkpoint itself; the cross-check below warns wherever
+# the two disagree, which is how a checkpoint that is not packaged the way its name
+# says shows up before the launch rather than during it.
 if [[ "${PROFILE}" == auto ]]; then
-  case "${MODEL_TYPE}" in
-    *deepseek_v4*) PROFILE=dsv4 ;;
-    *glm5_next*)   PROFILE=glm53 ;;
-    *)             PROFILE=generic ;;
+  # Lower-cased with every separator squeezed out, so one pattern covers the
+  # published name, an abbreviation of it and whatever the directory was renamed to:
+  # DeepSeek-V4-Flash-DSpark-w4a8-test1 and dsv4_w4a8_dspark_test both become a
+  # string holding deepseekv4flash-or-dsv4, w4a8 and dspark.
+  N="$(basename "${MODEL}" | tr '[:upper:]' '[:lower:]' | tr -d '._ -')"
+  case "${N}" in
+    *deepseekv4flash*|*dsv4*)
+      case "${N}" in
+        *w4a8*|*w8a8*)
+          # A quantized DeepSeek row: the scheme is in the name, and so is the
+          # drafter, except that these checkpoints default to the DSpark one.
+          case "${N}" in
+            *w8a8*)                  PROFILE=dsv4-w8a8 ;;
+            *mtp*)                   PROFILE=dsv4-w4a8-mtp ;;
+            *)                       PROFILE=dsv4-w4a8-dspark ;;
+          esac ;;
+        # No scheme in the name is the 0731 release itself, whose experts are MXFP4.
+        *)                           PROFILE=dsv4-mxfp ;;
+      esac ;;
+    *glm53flash*|*glm53*)
+      case "${N}" in
+        *mxfp*)                      PROFILE=glm53-mxfp8 ;;
+        *w4a8*)                      PROFILE=glm53-w4a8 ;;
+        *)                           PROFILE=glm53-w8a8 ;;
+      esac ;;
+    *)                               PROFILE=generic ;;
   esac
 fi
-oneof PROFILE dsv4 glm53 generic
+oneof PROFILE dsv4-mxfp dsv4-w8a8 dsv4-w4a8-mtp dsv4-w4a8-dspark \
+              glm53-mxfp8 glm53-w8a8 glm53-w4a8 generic
+
+# What each published checkpoint is, from the tutorials for the four released ones
+# and from the model cards for the three community W4A8 ones. SLOT_BITS is the
+# expert width the row's NUM_DEVICE_EXPERTS below was sized against, which is the
+# only thing the slot count has to be compared with.
 case "${PROFILE}" in
+  # DeepSeek-V4-Flash-0731. quant_method fp8 covers the LINEARS; the routed experts
+  # go to FP8_METHOD/ds_w4a8_moe, which is QuantType.W4A8MXFP, so this checkpoint
+  # offloads on 950DT like the other three.
+  dsv4-mxfp)        FAMILY=dsv4;    NAME_HW=a5; NAME_SCHEME=w4a8-mxfp; NAME_SPEC=dspark; SLOT_BITS=4 ;;
+  dsv4-w8a8)        FAMILY=dsv4;    NAME_HW=a3; NAME_SCHEME=w8a8;      NAME_SPEC=dspark; SLOT_BITS=4 ;;
+  # gdydems/DeepSeek-V4-Flash-w4a8-mtp: an ordinary MTP head, not a DSpark drafter.
+  dsv4-w4a8-mtp)    FAMILY=dsv4;    NAME_HW=a3; NAME_SCHEME=w4a8;      NAME_SPEC=mtp;    SLOT_BITS=4 ;;
+  # UploadWeight/DeepSeek-V4-Flash-DSpark-w4a8-test1 and its siblings.
+  dsv4-w4a8-dspark) FAMILY=dsv4;    NAME_HW=a3; NAME_SCHEME=w4a8;      NAME_SPEC=dspark; SLOT_BITS=4 ;;
+  glm53-mxfp8)      FAMILY=glm53;   NAME_HW=a5; NAME_SCHEME=w8a8-mxfp; NAME_SPEC=mtp;    SLOT_BITS=8 ;;
+  glm53-w8a8)       FAMILY=glm53;   NAME_HW=a3; NAME_SCHEME=w8a8;      NAME_SPEC=mtp;    SLOT_BITS=8 ;;
+  # macdoor/GLM-5.3-Flash-w4a8 and japanufo/glm-5.3-flash-w4a8-Ascend, both
+  # msModelSlim W4A8. The second keeps three sensitive layers at W8A8, so its
+  # experts report two schemes and the offload check below admits that.
+  glm53-w4a8)       FAMILY=glm53;   NAME_HW=a3; NAME_SCHEME=w4a8;      NAME_SPEC=mtp;    SLOT_BITS=8 ;;
+  generic)          FAMILY=generic ;;
+esac
+
+# The checkpoint's own answer wins where the probe could read one, since that is
+# what the engine binds; the row answers for what the probe cannot see. A
+# disagreement is worth saying out loud either way.
+if [[ -n "${QUANT_SCHEME}" && -n "${NAME_SCHEME}" && "${QUANT_SCHEME}" != "${NAME_SCHEME}" \
+      && "+${QUANT_SCHEME}+" != *"+${NAME_SCHEME}+"* ]]; then
+  warn "PROFILE=${PROFILE} expects ${NAME_SCHEME} experts and this checkpoint declares
+            ${QUANT_SCHEME}. Serving what the checkpoint says. Pin PROFILE or HW by hand if the
+            directory was renamed, or check that the weights are the ones the name claims."
+fi
+[[ -z "${QUANT_SCHEME}" ]] && QUANT_SCHEME="${NAME_SCHEME}"
+if [[ -n "${CKPT_SPEC}" && -n "${NAME_SPEC}" && "${CKPT_SPEC}" != "${NAME_SPEC}" ]]; then
+  warn "PROFILE=${PROFILE} expects a '${NAME_SPEC}' draft head and this checkpoint's config.json
+            declares '${CKPT_SPEC}'. Serving what the checkpoint says."
+fi
+[[ -z "${CKPT_SPEC}" ]] && CKPT_SPEC="${NAME_SPEC}"
+
+# The hardware column is the expert scheme restated: MXFP and FP8 weights are 950DT
+# and integer weights are A2/A3, which are exactly the two sets of dtypes the
+# tutorials pair with each. Only a checkpoint that declares no scheme at all leaves
+# it unresolved, and then only a profile that has a hardware column to pick needs
+# it said out loud.
+case "${QUANT_SCHEME}" in
+  "")            QUANT_KIND="" ;;
+  *mxfp*|*fp8*)  QUANT_KIND=mxfp ;;
+  *)             QUANT_KIND=int ;;
+esac
+if [[ "${HW}" == auto && -n "${NAME_HW}" ]]; then
+  HW="${NAME_HW}"
+elif [[ "${HW}" == auto ]]; then
+  case "${QUANT_KIND}" in
+    mxfp) HW=a5 ;;
+    int)  HW=a3 ;;
+    *)
+      if [[ "${FAMILY}" == generic ]]; then
+        HW=a5   # unused: every profile knob is empty on this row
+      else
+        die "cannot tell which hardware PROFILE=${PROFILE} should be served for: no expert scheme
+       under MODEL=${MODEL} (neither quant_model_description.json nor a quantization_config in
+       config.json names one), and the KV, indexer and SSM dtypes differ between 950DT and
+       A2/A3. Set HW=a5, HW=a3 or HW=a2."
+      fi
+      ;;
+  esac
+fi
+oneof HW a2 a3 a5
+
+# Whether the slot count below is this checkpoint's or the caller's, for the one
+# warning that depends on it: the profiled numbers were sized against the 8-bit
+# checkpoint each tutorial serves.
+NDE_PROFILED=0; [[ "${NUM_DEVICE_EXPERTS}" == profile ]] && NDE_PROFILED=1
+
+case "${FAMILY}" in
   dsv4)
-    # The V4-Flash card's serving values, and the ones every measurement on this
-    # checkpoint was taken with: changing one makes a run incomparable, not wrong.
+    # docs/source/tutorials/models/DeepSeek-V4-Flash.md, minus what belongs to the
+    # eight-card topology it is written for: tensor_parallel_size and the parallel sizes
+    # beside it are the first things the offload admission check refuses, and its context
+    # length is sized against eight cards' KV rather than one's.
     from_profile SERVED_NAME        deepseek-v4-flash-offload
-    from_profile NUM_DEVICE_EXPERTS 84
+    # 256000 on either column: the card's own 1048576 (A3) and 800000 (A2) are eight-card
+    # figures, and this is the length every measurement on one card was taken with.
     from_profile MAX_MODEL_LEN      256000
-    from_profile KV_CACHE_DTYPE     fp8
-    from_profile BLOCK_SIZE         256
-    from_profile INDEXER_KV_DTYPE   ''    # auto: on A5 the V4 indexer implements only fp8
+    # Sized on one 950 card. A3 carries 128 GB and A2 64 GB, so the headroom differs in
+    # both directions; this is the knob to sweep, not a fact about the checkpoint.
+    from_profile NUM_DEVICE_EXPERTS 84
     from_profile MM_LIMIT           ''    # no vision tower
-    PROFILE_SPEC=dspark
+    case "${HW}" in
+      a5)
+        from_profile KV_CACHE_DTYPE   fp8
+        from_profile BLOCK_SIZE       256
+        from_profile INDEXER_KV_DTYPE ''    # auto: on A5 the V4 indexer implements only fp8
+        ;;
+      a3)
+        # The A3 example serves DeepSeek-V4-Flash-0731-w8a8 with NO --kv-cache-dtype at
+        # all, an int8 KPool indexer cache, and 32-token blocks for the 4k prefix cache.
+        from_profile KV_CACHE_DTYPE   ''
+        from_profile BLOCK_SIZE       32
+        from_profile INDEXER_KV_DTYPE int8
+        ;;
+      a2)
+        # Same checkpoint and the same dtypes as A3; the A2 example differs in block size.
+        from_profile KV_CACHE_DTYPE   ''
+        from_profile BLOCK_SIZE       128
+        from_profile INDEXER_KV_DTYPE int8
+        ;;
+    esac
+    from_profile MAMBA_SSM_DTYPE    ''    # no SSM state in this architecture
     ;;
   glm53)
-    # docs/source/tutorials/models/GLM5.3-Flash.md, minus what belongs to the eight-card
-    # topology it is written for: tensor_parallel_size and enable_expert_parallel are the
-    # first things the offload admission check refuses, and its context length is sized
-    # against eight cards' KV rather than one's.
+    # docs/source/tutorials/models/GLM5.3-Flash.md, read the same way: one card, so the
+    # eight- and sixteen-card parallel sizes and the context length sized against them
+    # are dropped, and what is left is per-checkpoint rather than per-topology.
     from_profile SERVED_NAME        glm-5.3-flash-offload
     from_profile NUM_DEVICE_EXPERTS 68
     from_profile MAX_MODEL_LEN      131072
-    from_profile KV_CACHE_DTYPE     fp8   # the w8a8-mxfp8 checkpoint's C8 configuration
     from_profile BLOCK_SIZE         ''    # the card passes none: the backend picks
-    from_profile INDEXER_KV_DTYPE   fp8   # FP8 KPool indexer cache, 950DT
     from_profile MM_LIMIT           '{"image":1,"video":0}'
-    PROFILE_SPEC=mtp
+    case "${HW}" in
+      a5)
+        from_profile KV_CACHE_DTYPE   fp8   # the w8a8-mxfp8 checkpoint's C8 configuration
+        from_profile INDEXER_KV_DTYPE fp8   # FP8 KPool indexer cache, 950DT
+        from_profile MAMBA_SSM_DTYPE  ''    # the 950DT examples pin no SSM dtype
+        ;;
+      a3|a2)
+        # The A3 single-node example: int8 KV for the w8a8 checkpoint's C8 configuration,
+        # the indexer cache left at its default, and BF16 SSM state.
+        from_profile KV_CACHE_DTYPE   int8
+        from_profile INDEXER_KV_DTYPE ''
+        from_profile MAMBA_SSM_DTYPE  bfloat16
+        ;;
+    esac
     ;;
   generic)
     # Nothing is known about this checkpoint, so nothing is asserted about it: every
@@ -429,14 +818,34 @@ case "${PROFILE}" in
     # so it takes a length every preset's max_in still fits inside.
     from_profile SERVED_NAME      moe-offload
     from_profile MAX_MODEL_LEN    32768
-    for v in NUM_DEVICE_EXPERTS KV_CACHE_DTYPE BLOCK_SIZE INDEXER_KV_DTYPE MM_LIMIT; do
+    for v in NUM_DEVICE_EXPERTS KV_CACHE_DTYPE BLOCK_SIZE INDEXER_KV_DTYPE MAMBA_SSM_DTYPE \
+             MM_LIMIT; do
       from_profile "${v}" ''
     done
     ;;
 esac
+# Which drafter expert offload admits FOR THIS CHECKPOINT. The engine takes a
+# wider set than offload does: expert_offload_config.py admits the DSpark draft of
+# a DeepSeek V4 checkpoint and the MTP head of a GLM-5.3-Flash one, by draft
+# model_type and architecture, and refuses every other composition. So the pairing
+# is family AND draft head, and a checkpoint whose head is the other kind -- the
+# third-party DeepSeek V4 W4A8+MTP ones -- has no admitted drafter under offload.
+[[ "${FAMILY}" == dsv4  && "${CKPT_SPEC}" == dspark ]] && OFFLOAD_SPEC=dspark
+[[ "${FAMILY}" == glm53 && "${CKPT_SPEC}" == mtp    ]] && OFFLOAD_SPEC=mtp
+
 # Keyed off the checkpoint rather than the profile, because what decides this is
 # whether vllm-ascend has a quant_model_description.json to read at all.
 [[ "${QUANTIZATION}" == profile ]] && { QUANTIZATION=""; (( QUANT_DESC )) && QUANTIZATION=ascend; }
+# Each profiled slot count was sized on one card against one checkpoint, and
+# SLOT_BITS records that checkpoint's expert width. Serving narrower experts than
+# the count was sized for leaves the card holding fewer slots than it could -- how
+# many more is a measurement, and nothing here can take it. Only the narrowing
+# direction is worth a word; a wider scheme is caught by the engine's own OOM.
+if (( NDE_PROFILED )) && [[ "${SLOT_BITS}" == 8 && "${QUANT_SCHEME}" == w4a8* && "${QUANT_SCHEME}" != *+* ]]; then
+  warn "NUM_DEVICE_EXPERTS=${NUM_DEVICE_EXPERTS} was sized against 8-bit experts and this
+            checkpoint is ${QUANT_SCHEME}. Its experts are about half the bytes, so the card should
+            hold more slots than this default asks for: sweep it upward."
+fi
 (( MULTIMODAL )) && [[ -z "${MM_LIMIT}" ]] && warn "${ARCH:-this architecture} carries a vision
             tower and MM_LIMIT is empty, so the memory profiler reserves a full-size dummy image
             and video per request out of the same pool as the KV cache and the expert store."
@@ -500,24 +909,44 @@ if [[ -n "${MAX_OUTPUT_LEN}" ]]; then
   (( MAX_OUTPUT_LEN <= AIS_MAX_OUT ))  || die "MAX_OUTPUT_LEN exceeds ais_bench's ceiling of ${AIS_MAX_OUT}"
 fi
 
+# auto is the checkpoint's own answer, and the checkpoint can answer "none": a
+# drafter the weights do not carry is not something to fail the launch over.
 if [[ "${MTP}" == auto ]]; then
-  case "${PROFILE_SPEC}" in
+  case "${CKPT_SPEC}" in
     mtp)    MTP=1 ;;
     dspark) MTP=2 ;;
-    *) die "MTP=auto takes the drafter from the profile, and PROFILE=${PROFILE} names none.
-       A drafter is profiled for DeepSeek-V4 (MTP=2, dspark) and for GLM-5.3-Flash
-       (MTP=1, mtp); name one of those numbers to serve any other checkpoint with one." ;;
+    *) MTP=0
+       warn "MTP=auto found no draft head under MODEL=${MODEL}: config.json declares neither
+            dspark_target_layer_ids nor a positive num_nextn_predict_layers, so this runs without
+            speculation. Set MTP=1 or MTP=2 to serve a drafter the probe cannot see." ;;
   esac
+  # Dropping it beats failing the launch: the caller asked for this checkpoint's
+  # drafter, and under offload this checkpoint has none that the engine admits.
+  if (( OFFLOAD && MTP )) && [[ -z "${OFFLOAD_SPEC}" ]]; then
+    warn "MTP=auto found this checkpoint's '${CKPT_SPEC}' draft head, which expert offload does not
+            admit for a '${PROFILE}' model: it takes DeepSeek V4 + dspark and GLM-5.3-Flash + mtp only.
+            Serving without a drafter. OFFLOAD=0 serves it with one."
+    MTP=0
+  fi
 fi
 case "${MTP}" in
   0) SPEC_METHOD="";       SPEC_DEFAULT="";  SPEC_GREEDY=0 ;;
   1) SPEC_METHOD="mtp";    SPEC_DEFAULT=5;   SPEC_GREEDY=0 ;;
-  # dspark 5 is what the DeepSeek-V4-Flash-0731 card serves on one 950 card, what the
-  # checkpoint declares as its floor, and the width every upstream expert-pool number was
-  # taken at; the 7 of the 0731-w8a8 A2 recipe belongs to that eight-card lane, not this one.
-  2) SPEC_METHOD="dspark"; SPEC_DEFAULT=5;   SPEC_GREEDY=1 ;;
-  *) die "MTP must be 0 (off), auto (this model's), 1 (mtp, GLM-5.3) or 2 (dspark, DeepSeek V4)" ;;
+  # The DeepSeek-V4-Flash card says to take this from the checkpoint, which declares it
+  # as dspark_block_size; the probe read it. 5 is the fallback for a checkpoint that
+  # names none: what the 0731 card serves on one 950 card and the width every upstream
+  # expert-pool number was taken at. The 7 of the 0731-w8a8 A2 recipe belongs to that
+  # eight-card lane, not this one.
+  2) SPEC_METHOD="dspark"; SPEC_DEFAULT="${SPEC_WIDTH:-5}"; SPEC_GREEDY=1 ;;
+  *) die "MTP must be 0 (off), auto (this checkpoint's), 1 (mtp) or 2 (dspark)" ;;
 esac
+# A drafter the weights do not carry fails inside the engine with a message about
+# the draft config rather than about the checkpoint, so say it here.
+if [[ -n "${SPEC_METHOD}" && -n "${CKPT_SPEC}" && "${SPEC_METHOD}" != "${CKPT_SPEC}" ]]; then
+  die "MTP=${MTP} asks for the '${SPEC_METHOD}' drafter, but this checkpoint's config.json
+       declares a '${CKPT_SPEC}' draft head instead (dspark_target_layer_ids for dspark, a
+       positive num_nextn_predict_layers for mtp). Set MTP=auto, or MTP=0."
+fi
 # Only reachable when QUANTIZATION was cleared by hand, since its default follows the
 # presence of the description file. See the knob for why the draft is what breaks.
 if [[ -z "${QUANTIZATION}" ]] && (( QUANT_DESC )) && [[ -n "${SPEC_METHOD}" ]]; then
@@ -554,6 +983,34 @@ fi
 
 if (( OFFLOAD )); then
   [[ "${TOPK}" =~ ^[1-9][0-9]*$ ]] || die "cannot read num_experts_per_tok from ${MODEL}/config.json"
+  # Offload binds one adapter per routed layer and the registry holds four schemes.
+  # The engine's own refusal is an adapter lookup at the first routed layer, after
+  # CANN init and the weight load, so a scheme that is certainly not among the four
+  # is refused here instead. An unreadable scheme only warns: a description file
+  # that keys its experts some other way is a probe limitation, not a refusal.
+  UNSERVED=""
+  for part in ${QUANT_SCHEME//+/ }; do
+    case "${part}" in w4a8|w8a8|w4a8-mxfp|w8a8-mxfp) ;; *) UNSERVED+="${part} " ;; esac
+  done
+  if [[ -z "${QUANT_SCHEME}" ]]; then
+    warn "cannot read an expert scheme out of MODEL=${MODEL}, so whether offload has an adapter
+            for it is unknown until the first routed layer binds. Offload serves w4a8 and w8a8 on
+            A2/A3 and w4a8-mxfp and w8a8-mxfp on 950DT, and nothing else."
+  elif [[ -n "${UNSERVED}" ]]; then
+    die "expert offload has no adapter for ${UNSERVED% } experts: it serves w4a8 and w8a8 on the
+       STANDARD device family (A2, A3, A6) and w4a8-mxfp and w8a8-mxfp on FP8_OPTIMIZED (950/A5).
+       This checkpoint serves with OFFLOAD=0; to offload it, re-quantize it to one of those four
+       with msModelSlim."
+  elif [[ "${QUANT_SCHEME}" == *+* ]]; then
+    # Two admissible schemes across the backbone, which is a packaging choice and
+    # not a fault: the adapter is looked up per routed layer, so a checkpoint that
+    # keeps a few sensitive layers at W8A8 while the rest go to W4A8 binds both and
+    # offloads. Worth a word only because the slot count is one number for all of
+    # them, sized against whichever width dominates.
+    warn "this checkpoint's routed experts are not all one scheme (${QUANT_SCHEME}). Offload binds
+            an adapter per layer, so it serves; NUM_DEVICE_EXPERTS, though, is a single slot count
+            for layers of two different widths."
+  fi
   # PROFILE=generic knows no slot count, and offload cannot be configured without one.
   [[ -n "${NUM_DEVICE_EXPERTS}" ]] || die "PROFILE=${PROFILE} holds no slot count for
        model_type='${MODEL_TYPE:-unknown}', so set NUM_DEVICE_EXPERTS, which the engine needs
@@ -565,13 +1022,13 @@ if (( OFFLOAD )); then
     die "engine needs top_k <= NUM_DEVICE_EXPERTS < num_experts; got top_k=${TOPK},
        slots=${NUM_DEVICE_EXPERTS}, experts=${NUM_EXPERTS:-unknown}"
   fi
-  # Offload admits a drafter only for V4 + dspark or GLM-5.3 + mtp, and its refusal
-  # names no key, so check the pairing before launching. The profile is where that
-  # pairing is recorded, so a checkpoint without one cannot be given a drafter here.
-  if [[ -n "${SPEC_METHOD}" && "${SPEC_METHOD}" != "${PROFILE_SPEC}" ]]; then
+  # Offload admits a drafter only for V4 + dspark or GLM-5.3 + mtp, by draft
+  # model_type and architecture, and its refusal names no key -- so check the
+  # pairing before launching rather than after CANN init.
+  if [[ -n "${SPEC_METHOD}" && "${SPEC_METHOD}" != "${OFFLOAD_SPEC}" ]]; then
     die "MTP=${MTP} asks for the '${SPEC_METHOD}' drafter, but with offload this checkpoint
-       (model_type='${MODEL_TYPE:-unknown}', PROFILE=${PROFILE}) admits '${PROFILE_SPEC:-none}'.
-       Set MTP=0, or MTP=auto to take this checkpoint's own."
+       (model_type='${MODEL_TYPE:-unknown}', draft head '${CKPT_SPEC:-none}') admits
+       '${OFFLOAD_SPEC:-none}'. Set MTP=0, or MTP=auto, or OFFLOAD=0."
   fi
   (( DECODE_TOKENS > CAPTURE_BOUND )) && warn "decode width ${DECODE_TOKENS} exceeds slots/top_k=${CAPTURE_BOUND}:
             every step takes the eager full-expert pool and no graph is replayed. Raise
@@ -858,6 +1315,7 @@ SERVE=( vllm serve "${MODEL}" --host 0.0.0.0 --port "${PORT}"
 # One key only: AttentionConfig forbids unknown ones, so a flag copied from another
 # vendor's model card takes the server down at startup.
 [[ -n "${INDEXER_KV_DTYPE}" ]] && SERVE+=( --attention-config "{\"indexer_kv_dtype\":\"${INDEXER_KV_DTYPE}\"}" )
+[[ -n "${MAMBA_SSM_DTYPE}"  ]] && SERVE+=( --mamba-ssm-cache-dtype "${MAMBA_SSM_DTYPE}" )
 [[ -n "${TOKENIZER_MODE}"   ]] && SERVE+=( --tokenizer-mode "${TOKENIZER_MODE}" )
 [[ -n "${TOOL_PARSER}"      ]] && SERVE+=( --tool-call-parser "${TOOL_PARSER}" --enable-auto-tool-choice )
 [[ -n "${REASONING_PARSER}" ]] && SERVE+=( --reasoning-parser "${REASONING_PARSER}" )
@@ -883,8 +1341,9 @@ fi
 echo "────────────────────────────────────────────────────────────"
 echo "  started : $(date '+%F %T')  pid $$  run=${RUN} mode=$( ((THINK)) && echo "${THINK_EFFORT}" || echo non-think )"
 echo "  serve   : ${SERVED_NAME} on :${PORT} (card ${CARD})"
-echo "  model   : profile=${PROFILE} type=${MODEL_TYPE:-?} quant=${QUANTIZATION:-none}" \
-     "mm=${MM_LIMIT:-unlimited}"
+echo "  model   : profile=${PROFILE} hw=${HW} type=${MODEL_TYPE:-?}" \
+     "scheme=${QUANT_SCHEME:-unknown} quant=${QUANTIZATION:-none}" \
+     "draft=${CKPT_SPEC:-none}/${SPEC_METHOD:-off} mm=${MM_LIMIT:-unlimited}"
 if (( OFFLOAD )); then
   echo "  offload : slots=${NUM_DEVICE_EXPERTS} top_k=${TOPK} num_experts=${NUM_EXPERTS:-?}" \
        "subst=$( ((SUBST)) && echo on || echo off) stats=$( ((CACHE_STATS)) && echo on || echo off)" \
@@ -896,7 +1355,7 @@ fi
 if (( GRAPH_ON )); then echo "  graph   : ${CUDAGRAPH_MODE} capture=[${CAPTURE_SIZES}]"
 else                    echo "  graph   : OFF (eager)"; fi
 echo "  kv      : dtype=${KV_CACHE_DTYPE:-engine default} block=${BLOCK_SIZE:-engine default}" \
-     "indexer=${INDEXER_KV_DTYPE:-auto}"
+     "indexer=${INDEXER_KV_DTYPE:-auto} ssm=${MAMBA_SSM_DTYPE:-auto}"
 [[ -n "${SPEC_CFG}" ]] && echo "  spec    : ${SPEC_CFG}"
 for t in ${TASK_LIST}; do
   if [[ -n "${T_ACCN[$t]}" ]]; then n=$(( ${T_ACCN[$t]} * ${T_PARTS[$t]} )); else n="${T_ITEMS[$t]}"; fi
@@ -1074,7 +1533,8 @@ else
   ok=0
   for ((i=0; i<WAIT/2; i++)); do
     kill -0 "${SERVE_PID}" 2>/dev/null || die "serve exited during startup (see ${SERVE_LOG}).
-       With offload on, suspect the admission check first: non-A5 hardware, a compilation mode
+       With offload on, suspect the admission check first: a device outside the STANDARD and
+       FP8_OPTIMIZED families, an expert scheme no adapter serves, a compilation mode
        other than NONE + FULL_DECODE_ONLY, a parallel size above 1, or num_device_experts outside
        [top_k, num_experts) — the ValueError names the key. An unknown key inside
        --speculative-config also raises here. A shape mismatch in dsa_v1.py _build_sas_metadata
